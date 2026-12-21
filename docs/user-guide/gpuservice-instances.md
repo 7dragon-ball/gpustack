@@ -220,3 +220,66 @@ Click `Stop` to stop an instance and `Start` to start it again — useful for te
     Stopping an instance releases its compute resources, and starting it re-creates the instance. The instance is then assigned a new IP address, and any data in ephemeral storage is lost.
 
 Click `Delete` to delete an instance and release all of its resources.
+
+## ComputeMaster Worker tunnel
+
+This fork adds an optional SSH transport for Kubernetes GPU Service instances on GPUStack v2.3.1. ComputeMaster owns user authentication, password rotation, lease expiry, WebShell and audit. Its gateway connects to a private WebSocket on GPUStack. The Worker reuses its outbound `/connect` session to reach port 22 on the selected Pod. This path needs no node SSH account, public Pod port or per-node relay.
+
+### Build and choose a deployment
+
+Build for each target architecture from the root of the fork. The overlay retains the original entrypoint and copies only the tunnel modules. For an offline build, preload the Dockerfile frontend and matching base image. Pass the local base image reference with `--build-arg GPUSTACK_IMAGE=...`.
+
+```sh
+docker build -f pack/Dockerfile.instance-ssh -t gpustack-instance-ssh:v2.3.1 .
+```
+
+Use the image on the instance Workers and choose one server layout.
+
+- **Separate ingress** keeps the original GPUStack Server running. Run one ingress process on its host with access to `127.0.0.1:80`. Point only the instance Workers at that ingress. It forwards allowlisted Worker calls and the original protocol to GPUStack. Keep ComputeMaster's management API address on the original Server.
+- **Embedded** uses the image on the GPUStack Server too. Mount the policy file and set `GPUSTACK_INSTANCE_SSH_POLICY_FILE` on the Server. Restrict the two WebSocket routes below to the gateway. A Worker and its gateway connection must reach the same process. There is no cross-server fallback.
+
+### Policy and Worker setup
+
+Generate a separate tunnel credential with 32 random bytes encoded as 64 lowercase hex characters. Store it only in the gateway's `keys/instance-tunnel` with mode `0600`. In the following policy template, replace the placeholder with the lowercase SHA-256 hex digest of the encoded credential without a newline. Use the actual cluster ID and owning principal ID. Mount the file read-only at `/keys/policy.json`.
+
+```json
+{
+  "token_sha256": "<sha256-of-tunnel-credential>",
+  "cluster_id": 1,
+  "owner_principal_id": 1,
+  "namespace": "gpustack-default",
+  "prefix": "cm-test-"
+}
+```
+
+Set `GPUSTACK_PROXY_MODE=tunnel`, `GPUSTACK_INSTANCE_SSH_NAMESPACE=gpustack-default` and `GPUSTACK_INSTANCE_SSH_PREFIX=cm-test-` on each Worker. Set `GPUSTACK_RUNTIME_KUBERNETES_NODE_NAME` from `spec.nodeName` via the Downward API. Match the namespace and prefix in the policy, admission rules and ComputeMaster delivery configuration.
+
+The Worker needs its Kubernetes ServiceAccount token, cluster CA and `get` on Pods in that namespace. This grant allows reading any named Pod there. The application checks the prefix. Review ComputeMaster's `deploy/cluster-k3s/computemaster-ssh-identity/` manifests before applying them. New Pods need CPU and memory limits at Pod level, the `quay.io/gpustack/ssh-server:v1.4.0` sidecar named `sshd`, and the `cm-ssh-identity` init container reporting the Ed25519 host public key. The instance must reference exactly one managed SSH key named `cm-` followed by 32 lowercase hex characters.
+
+### Separate ingress example
+
+Use an isolated host directory containing only `policy.json`, `management` (a dedicated GPUStack management API key) and `registration.sha256` (the hex SHA-256 digest of the cluster registration token, excluding the newline). Restrict file permissions. Keep management credentials off Workers. Replace these example private addresses in `edge.env`. Use the source IPs **seen by the ingress**. Worker sources and the gateway source must be disjoint. The node map uses Worker names and their registered IPv4 addresses.
+
+```text
+GPUSTACK_INSTANCE_SSH_POLICY_FILE=/keys/policy.json
+INSTANCE_GATEWAY_SOURCE=10.70.0.10
+WORKER_SOURCES=10.70.0.21,10.70.0.22
+INSTANCE_NODES={"worker-a":"10.70.0.21","worker-b":"10.70.0.22"}
+```
+
+On Linux, bind to a protected interface shared with the gateway and Workers. Set `EDGE_BIND_IP` to its IP and `EDGE_KEYS` to the absolute path of the directory above. This example uses HTTP/WS inside a protected network. Port 8443 alone provides no encryption. Use a private encrypted network or TLS with verified peers over untrusted links. Do not rely on forwarded headers or shared NAT for identity.
+
+```sh
+docker run --network host --env-file edge.env \
+  --mount "type=bind,src=${EDGE_KEYS:?},dst=/keys,readonly" \
+  --entrypoint python3 gpustack-instance-ssh:v2.3.1 \
+  -m uvicorn gpustack.websocket_proxy.instance_edge:app \
+  --host "${EDGE_BIND_IP:?}" --port 8443 --workers 1 --no-proxy-headers --no-access-log
+```
+
+### Verify and roll back
+
+1. Run `uv run pytest -q tests/websocket_proxy/test_instance_ssh.py tests/websocket_proxy/test_instance_edge.py` for the in-memory checks.
+2. Check that the original API shows the expected Workers as Ready in tunnel mode. The gateway sends its own bearer credential to `/v2/gpu-instances/ssh-ready`. A positive probe confirms one Worker channel only.
+3. For a test instance, the gateway opens `/v2/gpu-instances/{id}/ssh-tunnel`, verifies the Pod UID, address, image, limits and SSH host key, then sends binary `start`. GPUStack rechecks the target and the Worker rechecks the Pod before dialing. Both revalidate every eight seconds. Test CPU and whole-device access, WebShell, SSH password login, rejection after identity changes, expiry and cleanup.
+4. To roll back, stop new deliveries, revoke access and drain sessions. Restore Worker images and the previous Server URL, then stop the separate ingress or restore the embedded Server image and unset the policy variable. Remove dedicated credentials and admission rules only after confirming no dependent instances remain.

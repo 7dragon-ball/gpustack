@@ -1,0 +1,28 @@
+# syntax=docker/dockerfile:1
+# Build from the root of this fork. Preserve the upstream Worker entrypoint.
+ARG GPUSTACK_IMAGE=quay.io/gpustack/gpustack:v2.3.1
+FROM ${GPUSTACK_IMAGE}
+
+RUN --mount=type=bind,source=gpustack,target=/tmp/instance-ssh python3 -B - <<'PY'
+from pathlib import Path
+from shutil import copyfile
+
+import gpustack
+
+if gpustack.__version__.removeprefix("v") != "2.3.1":
+    raise RuntimeError("The instance SSH overlay requires GPUStack v2.3.1")
+
+source = Path("/tmp/instance-ssh")
+package = Path(gpustack.__file__).resolve().parent
+for module in (
+    "routes/instance_ssh.py",
+    "routes/routes.py",
+    "websocket_proxy/connection_manager.py",
+    "websocket_proxy/instance_edge.py",
+    "websocket_proxy/instance_stream.py",
+    "websocket_proxy/message_client.py",
+    "websocket_proxy/message_server.py",
+    "worker/instance_ssh.py",
+):
+    copyfile(source / module, package / module)
+PY

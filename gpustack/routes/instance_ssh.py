@@ -1,0 +1,220 @@
+"""Private Worker tunnel for the colocated instance gateway. Disabled by default."""
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+import secrets
+from pathlib import Path
+from typing import Dict, NamedTuple, Optional, Tuple
+from uuid import UUID
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, ConfigDict, Field
+from sqlmodel import select
+
+from gpustack.schemas.gpu_instances import GPUInstance
+from gpustack.schemas.workers import Worker, WorkerStateEnum
+from gpustack.schemas.config import ModelInstanceProxyModeEnum
+from gpustack.server.db import async_session
+from gpustack.websocket_proxy.connection_manager import ConnectionManager
+from gpustack.websocket_proxy.instance_stream import (
+    MAX_CHUNK,
+    instance_stream,
+    run_until_closed,
+)
+
+router = APIRouter()
+logger = logging.getLogger(__name__)
+
+
+class TunnelPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    token_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    cluster_id: int = Field(gt=0)
+    owner_principal_id: int = Field(gt=0)
+    namespace: str = Field(pattern=r"^[a-z0-9][-a-z0-9]{1,61}[a-z0-9]$")
+    prefix: str = Field(pattern=r"^[a-z][a-z0-9-]{6,24}-$")
+
+
+class TunnelTarget(NamedTuple):
+    """Keep the managed key reference local for revalidation across a session."""
+
+    pod: Dict[str, str]
+    key_name: str
+
+
+def authorize(ws: WebSocket) -> TunnelPolicy:
+    """Authenticate the private gateway against its current on-disk policy."""
+    path = os.getenv("GPUSTACK_INSTANCE_SSH_POLICY_FILE")
+    if not path or "origin" in ws.headers or ws.query_params:
+        raise PermissionError()
+    values = ws.headers.getlist("authorization")
+    if len(values) != 1 or not re.fullmatch(r"Bearer [a-f0-9]{64}", values[0]):
+        raise PermissionError()
+    policy = TunnelPolicy.model_validate_json(Path(path).read_bytes())
+    digest = hashlib.sha256(values[0][7:].encode()).hexdigest()
+    if not secrets.compare_digest(policy.token_sha256, digest):
+        raise PermissionError()
+    return policy
+
+
+def target_for(instance: GPUInstance, policy: TunnelPolicy) -> TunnelTarget:
+    """Restrict targets to ready instances with one platform-managed SSH key."""
+    status = instance.status
+    if (
+        instance.cluster_id != policy.cluster_id
+        or instance.owner_principal_id != policy.owner_principal_id
+        or instance.deleted_at is not None
+        or not instance.name.startswith(policy.prefix)
+        or status is None
+        or not instance.is_ready()
+        or status.namespace != policy.namespace
+        or not status.node_name
+        or not status.pod_ips
+        or not instance.spec.ssh_public_keys
+        or len(instance.spec.ssh_public_keys) != 1
+        or not re.fullmatch(r"cm-[0-9a-f]{32}", instance.spec.ssh_public_keys[0].name)
+    ):
+        raise PermissionError()
+    pod = dict(
+        name=instance.name,
+        node=status.node_name,
+        namespace=status.namespace,
+        ip=status.pod_ips[0].ip,
+        image=instance.spec.image,
+    )
+    return TunnelTarget(pod, instance.spec.ssh_public_keys[0].name)
+
+
+async def resolve(
+    ws: WebSocket, policy: TunnelPolicy, instance_id: Optional[int]
+) -> Tuple[ConnectionManager, Optional[TunnelTarget]]:
+    """Resolve a policy-scoped instance to its authenticated local Worker link."""
+    if instance_id is not None and instance_id <= 0:
+        raise PermissionError()
+    # Standalone Worker ingress uses the Server API and has no database access.
+    upstream = getattr(ws.app.state, "instance_resolver", None)
+    if upstream is not None:
+        return await upstream(ws, policy, instance_id)
+    # Release the database session before starting a long-lived stream.
+    managers = ws.app.state.message_server_handler.connection_managers
+    async with async_session() as db:
+        workers = select(Worker).where(
+            Worker.deleted_at.is_(None),
+            Worker.cluster_id == policy.cluster_id,
+            Worker.owner_principal_id == policy.owner_principal_id,
+            Worker.state == WorkerStateEnum.READY,
+            Worker.unreachable.is_(False),
+            Worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL,
+        )
+        target = None
+        if instance_id is not None:
+            query = select(GPUInstance).where(
+                GPUInstance.id == instance_id,
+                GPUInstance.cluster_id == policy.cluster_id,
+                GPUInstance.owner_principal_id == policy.owner_principal_id,
+                GPUInstance.deleted_at.is_(None),
+            )
+            row = (await db.exec(query)).one_or_none()
+            if row is None:
+                raise PermissionError()
+            target = target_for(row, policy)
+            workers = workers.where(Worker.name == target.pod["node"])
+        for worker in (await db.exec(workers)).all():
+            try:
+                uid = UUID(worker.worker_uuid)
+            except ValueError:
+                continue
+            manager = managers.get(uid)
+            if manager is None or manager.websocket is None:
+                continue
+            user = manager.websocket.scope.get("user")
+            peer = getattr(user, "worker", None)
+            if (
+                peer is not None
+                and peer.id == worker.id
+                and peer.worker_uuid == worker.worker_uuid
+            ):
+                return manager, target
+    raise PermissionError()
+
+
+async def _forward_to_gateway(ws, stream):
+    while data := await stream.read():
+        await ws.send_bytes(data)
+
+
+async def _forward_to_worker(ws, stream):
+    while data := await ws.receive_bytes():
+        if len(data) > MAX_CHUNK:
+            raise PermissionError()
+        await stream.write(data)
+
+
+async def _check_current(ws, manager, target, policy, instance_id):
+    if authorize(ws) != policy or await resolve(ws, policy, instance_id) != (
+        manager,
+        target,
+    ):
+        raise PermissionError()
+
+
+async def _revalidate(ws, manager, target, policy, instance_id):
+    while True:
+        await asyncio.sleep(8)
+        await _check_current(ws, manager, target, policy, instance_id)
+
+
+async def _serve(ws: WebSocket, instance_id: Optional[int]) -> None:
+    close_code = 1000
+    try:
+        policy = authorize(ws)
+        manager, target = await resolve(ws, policy, instance_id)
+        await ws.accept()
+        async with instance_stream(manager) as stream:
+            if instance_id is None:
+                await ws.send_json({"ready": True})
+                return
+            await stream.write(json.dumps(target.pod).encode())
+            hello = json.loads(await stream.read(timeout=6))
+            if hello.get("ready") is not True or any(
+                hello.get(k) != v for k, v in target.pod.items()
+            ):
+                raise PermissionError()
+            await ws.send_json(hello)
+            if await asyncio.wait_for(ws.receive_bytes(), timeout=6) != b"start":
+                return
+            await _check_current(ws, manager, target, policy, instance_id)
+            await stream.write(b"start")
+            await run_until_closed(
+                _forward_to_gateway(ws, stream),
+                _forward_to_worker(ws, stream),
+                _revalidate(ws, manager, target, policy, instance_id),
+                stream.wait_closed(),
+            )
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        close_code = 1008
+        # Validation exceptions may contain the input. Only emit the class.
+        logger.debug("Instance channel closed (%s)", type(exc).__name__)
+    finally:
+        try:
+            await ws.close(code=close_code)
+        except (WebSocketDisconnect, RuntimeError, OSError):
+            pass
+
+
+@router.websocket("/ssh-ready")
+async def ssh_ready(websocket: WebSocket) -> None:
+    """Probe an authenticated Worker channel without opening a Pod connection."""
+    await _serve(websocket, None)
+
+
+@router.websocket("/{instance_id}/ssh-tunnel")
+async def ssh_tunnel(websocket: WebSocket, instance_id: int) -> None:
+    """Bridge one authorized instance after the gateway validates its identity."""
+    await _serve(websocket, instance_id)

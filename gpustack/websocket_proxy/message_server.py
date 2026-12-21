@@ -577,6 +577,7 @@ class MessageServerHandler:
         cidr_list = client_info.cidrs
         socket_list = client_info.unix_sockets
 
+        reconnecting = client_id in self.client_registry
         connection_manager = ConnectionManager(websocket)
         self.connection_managers[client_id] = connection_manager
 
@@ -584,9 +585,12 @@ class MessageServerHandler:
         client_info.server_id = self._server_info.server_id
         self.client_registry[client_id] = client_info
 
-        # Index CIDRs for efficient lookup
-        for cidr in cidr_list:
-            self._cidr_registry.insert(cidr, client_id)
+        # A reconnect replaces the host routes of the previous socket.
+        if reconnecting:
+            self._cidr_registry.update_client(client_id, cidr_list)
+        else:
+            for cidr in cidr_list:
+                self._cidr_registry.insert(cidr, client_id)
 
         logger.debug(
             f"[Server] Client registered via WS: {client_id}, CIDRs: {cidr_list}"
@@ -600,7 +604,10 @@ class MessageServerHandler:
 
         if self._callback_on_connect:
             await self._safe_callback(self._callback_on_connect, None, client_info)
-        await self.handle_client(websocket, client_id, generation)
+        try:
+            await self.handle_client(websocket, client_id, generation)
+        finally:
+            await connection_manager.close_instance_sessions()
 
     async def handle_server_federation(
         self,
@@ -668,8 +675,10 @@ class MessageServerHandler:
                     logger.trace(f"[Server] Received: {msg.get_type()}")
 
                     if isinstance(msg, SessionBaseMessage):
-                        if client_id in self.connection_managers:
-                            await self.connection_managers[client_id].dispatch(msg)
+                        manager = self.connection_managers.get(client_id)
+                        if manager is None or manager.websocket is not websocket:
+                            break
+                        await manager.dispatch(msg)
                     elif isinstance(msg, HeartbeatMessage):
                         response = HeartbeatMessage(timestamp=msg.timestamp)
                         await websocket.send_bytes(pack_message(response))
@@ -683,29 +692,33 @@ class MessageServerHandler:
         except Exception as e:
             logger.debug(f"[Server] Client error: {e}")
         finally:
-            # Get client info before removing
-            client_info = self.client_registry.get(client_id)
-            cidr_list = client_info.cidrs if client_info else []
-            socket_list = client_info.unix_sockets if client_info else []
+            # The UUID is stable across reconnects. Only the current socket
+            # owns the routes, registry entry and disconnect callback.
+            manager = self.connection_managers.get(client_id)
+            if manager is not None and manager.websocket is websocket:
+                await self._unregister_client(client_id, generation)
 
-            if client_id and client_id in self.client_registry:
-                self._cidr_registry.remove_client(client_id)
-                del self.client_registry[client_id]
-            if client_id and client_id in self.connection_managers:
-                del self.connection_managers[client_id]
+    async def _unregister_client(self, client_id: uuid.UUID, generation: int) -> None:
+        client_info = self.client_registry.get(client_id)
+        cidr_list = client_info.cidrs if client_info else []
+        socket_list = client_info.unix_sockets if client_info else []
 
-            # Broadcast client disconnection to peers
-            await self.broadcast_client_update(
-                "remove", client_id, cidr_list, socket_list
+        if client_id and client_id in self.client_registry:
+            self._cidr_registry.remove_client(client_id)
+            del self.client_registry[client_id]
+        if client_id and client_id in self.connection_managers:
+            del self.connection_managers[client_id]
+
+        # Broadcast client disconnection to peers
+        await self.broadcast_client_update("remove", client_id, cidr_list, socket_list)
+
+        # Call disconnect callback (filtered by generation to avoid stale callbacks)
+        if self._callback_on_disconnect:
+            await self._safe_disconnect_callback(
+                self._callback_on_disconnect, client_info, generation
             )
 
-            # Call disconnect callback (filtered by generation to avoid stale callbacks)
-            if self._callback_on_disconnect:
-                await self._safe_disconnect_callback(
-                    self._callback_on_disconnect, client_info, generation
-                )
-
-            logger.debug(f"[Server] Client disconnected: {client_id}")
+        logger.debug(f"[Server] Client disconnected: {client_id}")
 
 
 def handler_getter(websocket: WebSocket) -> MessageServerHandler:

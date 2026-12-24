@@ -1,0 +1,44 @@
+# syntax=docker/dockerfile:1
+# Build from the root of this fork. Preserve the upstream Worker entrypoint.
+ARG GPUSTACK_IMAGE=quay.io/gpustack/gpustack:v2.3.1
+FROM ${GPUSTACK_IMAGE}
+
+RUN --mount=type=bind,source=gpustack,target=/tmp/instance-ssh python3 -B - /tmp/instance-ssh <<'PY'
+import sys
+from pathlib import Path
+from shutil import copyfile
+
+import gpustack
+
+if gpustack.__version__.removeprefix("v") != "2.3.1":
+    raise RuntimeError("The instance SSH overlay requires GPUStack v2.3.1")
+
+source = Path(sys.argv[1])
+package = Path(gpustack.__file__).resolve().parent
+for module in (
+    "routes/instance_ssh.py",
+    "websocket_proxy/connection_manager.py",
+    "websocket_proxy/instance_edge.py",
+    "websocket_proxy/instance_pools.py",
+    "websocket_proxy/instance_stream.py",
+    "websocket_proxy/message_client.py",
+    "websocket_proxy/message_server.py",
+    "worker/instance_ssh.py",
+):
+    copyfile(source / module, package / module)
+
+# Keep the base release's routes and their permission checks. The development
+# route table imports modules that are not shipped in the v2.3.1 image.
+routes = package / "routes/routes.py"
+if "instance_ssh_router" in routes.read_text():
+    raise RuntimeError("Expected a base image without the instance SSH extension")
+with routes.open("a") as f:
+    f.write("""
+from gpustack.routes.instance_ssh import router as instance_ssh_router
+api_router.include_router(
+    instance_ssh_router,
+    prefix=f"{versioned_prefix}/gpu-instances",
+    include_in_schema=False,
+)
+""")
+PY

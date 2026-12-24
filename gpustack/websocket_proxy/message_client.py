@@ -95,12 +95,15 @@ class MessageClient:
                     INITIAL_RECONNECT_DELAY  # Reset delay on successful connection
                 )
 
-                async for raw_data in self._websocket:
-                    msg = parse_message(raw_data)
-                    logger.trace(f"[Client] Received: {msg.get_type()}")
+                try:
+                    async for raw_data in self._websocket:
+                        msg = parse_message(raw_data)
+                        logger.trace(f"[Client] Received: {msg.get_type()}")
 
-                    if isinstance(msg, SessionBaseMessage):
-                        await connection_manager.dispatch(msg)
+                        if isinstance(msg, SessionBaseMessage):
+                            await connection_manager.dispatch(msg)
+                finally:
+                    await connection_manager.close_instance_sessions()
 
             except ConnectionClosed:
                 # Suppress ConnectionClosed - reconnect automatically

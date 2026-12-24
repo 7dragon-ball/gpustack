@@ -1,0 +1,489 @@
+"""Exercise both halves of the instance protocol without a cluster or database."""
+
+import asyncio
+import base64
+import hashlib
+import json
+import secrets
+import ssl
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from starlette.datastructures import Headers
+from starlette.websockets import WebSocketDisconnect
+
+from gpustack.routes import instance_ssh as server
+from gpustack.websocket_proxy.connection_manager import (
+    ClientConnectionManager,
+    ConnectionManager,
+)
+from gpustack.websocket_proxy.instance_stream import (
+    INSTANCE_CHANNEL,
+    InstanceStream,
+    MAX_CHUNK,
+    instance_stream,
+)
+from gpustack.websocket_proxy.message import (
+    ConnectRequestMessage,
+    DataMessage,
+    DisconnectMessage,
+    RegisteredClientInfo,
+    pack_message,
+    parse_message,
+)
+from gpustack.websocket_proxy.message_server import MessageServerHandler
+from gpustack.worker import instance_ssh as worker
+
+TARGET = dict(
+    name="cm-test-cpu1",
+    node="worker-2",
+    namespace="gpustack-default",
+    ip="10.42.1.123",
+    image="example.invalid/test:1",
+)
+KEY = (
+    "ssh-ed25519 "
+    + base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + bytes(range(32))).decode()
+)
+PATH = "/v2/gpu-instances/21/ssh-tunnel"
+
+
+@pytest.fixture
+def pod(monkeypatch):
+    monkeypatch.setenv("GPUSTACK_INSTANCE_SSH_PREFIX", "cm-test-")
+    monkeypatch.setenv("GPUSTACK_INSTANCE_SSH_NAMESPACE", TARGET["namespace"])
+    monkeypatch.setenv("GPUSTACK_RUNTIME_KUBERNETES_NODE_NAME", TARGET["node"])
+    return dict(
+        metadata=dict(
+            name=TARGET["name"],
+            namespace=TARGET["namespace"],
+            uid="first",
+            labels={
+                "resource.gpustack.ai/type": "instances",
+                "app.kubernetes.io/part-of": "owner",
+            },
+            ownerReferences=[
+                dict(
+                    kind="Instance",
+                    apiVersion="worker.gpustack.ai/v1alpha1",
+                    uid="owner",
+                    controller=True,
+                    name=TARGET["name"],
+                )
+            ],
+        ),
+        spec=dict(
+            nodeName=TARGET["node"],
+            resources=dict(limits=dict(cpu="1", memory="2Gi")),
+            containers=[
+                dict(name="sshd", image=worker.SSH_IMAGE),
+                dict(name="main", image=TARGET["image"]),
+            ],
+        ),
+        status=dict(
+            phase="Running",
+            podIP=TARGET["ip"],
+            conditions=[dict(type="Ready", status="True")],
+            initContainerStatuses=[
+                dict(
+                    name="cm-ssh-identity",
+                    state=dict(terminated=dict(exitCode=0, message=KEY)),
+                )
+            ],
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"node": "worker-1"},
+        {"namespace": "default"},
+        {"ip": "127.0.0.1"},
+        {"ip": "169.254.169.254"},
+        {"ip": "10.42.1.124"},
+        {"name": "cm-test-../secret"},
+        {"image": "different"},
+    ],
+)
+def test_target_must_match_local_pod(pod, change):
+    with pytest.raises(PermissionError):
+        worker.pod_identity(dict(TARGET, **change), pod)
+
+
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        (("metadata", "deletionTimestamp"), "now"),
+        (("metadata", "ownerReferences", 0, "uid"), "replacement"),
+        (("spec", "hostNetwork"), True),
+        (("spec", "containers", 0, "image"), "other"),
+        (("status", "conditions", 0, "status"), "False"),
+        (
+            ("status", "initContainerStatuses", 0, "state", "terminated", "message"),
+            "untrusted",
+        ),
+    ],
+)
+def test_reject_other_pod_identity(pod, path, value):
+    obj = pod
+    for attr in path[:-1]:
+        obj = obj[attr]
+    obj[path[-1]] = value
+    with pytest.raises(PermissionError):
+        worker.pod_identity(TARGET, pod)
+
+
+class Wire:
+    async def send(self, data):
+        await self.peer.dispatch(parse_message(data))
+
+
+def pair():
+    tx, rx = Wire(), Wire()
+    tx.peer = ClientConnectionManager(rx)
+    rx.peer = ConnectionManager(tx)
+    return rx.peer, tx.peer
+
+
+class Echo:
+    def __init__(self):
+        self.reader = None
+        self.closed = False
+
+    def write(self, data):
+        self.reader.feed_data(data)
+
+    async def drain(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+    async def wait_closed(self):
+        pass
+
+
+@pytest.fixture
+def endpoint(monkeypatch, pod, tmp_path):
+    token = secrets.token_hex(32)
+    path = tmp_path / "policy.json"
+    path.write_text(
+        json.dumps(
+            dict(
+                token_sha256=hashlib.sha256(token.encode()).hexdigest(),
+                cluster_id=3,
+                owner_principal_id=4,
+                namespace=TARGET["namespace"],
+                prefix="cm-test-",
+            )
+        )
+    )
+    monkeypatch.setenv("GPUSTACK_INSTANCE_SSH_POLICY_FILE", str(path))
+    row = server.GPUInstance.model_validate(
+        dict(
+            id=21,
+            cluster_id=3,
+            owner_principal_id=4,
+            deleted_at=None,
+            name=TARGET["name"],
+            spec=dict(
+                type="cpu",
+                image=TARGET["image"],
+                ssh_public_keys=[dict(name="cm-" + "a" * 32)],
+            ),
+            status=dict(
+                namespace=TARGET["namespace"],
+                node_name=TARGET["node"],
+                phase="Ready",
+                pod_ips=[dict(ip=TARGET["ip"])],
+            ),
+        )
+    )
+    uid = uuid4()
+    peer = NS(id=2, worker_uuid=str(uid))
+    db = AsyncMock()
+    db.__aenter__.return_value = db
+
+    async def execute(query):
+        if query.column_descriptions[0]["entity"] == server.Worker:
+            return NS(all=lambda: [peer])
+        return NS(one_or_none=lambda: row)
+
+    db.exec.side_effect = execute
+    monkeypatch.setattr(server, "async_session", lambda: db)
+    manager, client = pair()
+    manager.websocket.scope = dict(user=NS(worker=peer))
+    app = FastAPI()
+    app.include_router(server.router, prefix="/v2/gpu-instances")
+    app.state.message_server_handler = NS(connection_managers={uid: manager})
+    monkeypatch.setattr(
+        worker,
+        "_resolve_kube_target",
+        lambda: ("https://kube.invalid", ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)),
+    )
+
+    async def observe(client, target):
+        return worker.pod_identity(target, pod)
+
+    monkeypatch.setattr(worker, "_observe", observe)
+    echo = Echo()
+
+    async def open_ssh(ip):
+        echo.reader = asyncio.StreamReader()
+        return echo.reader, echo
+
+    dial = AsyncMock(side_effect=open_ssh)
+    monkeypatch.setattr(worker, "_open_ssh", dial)
+    return NS(
+        app=app,
+        headers={"authorization": "Bearer " + token},
+        row=row,
+        pod=pod,
+        manager=manager,
+        client=client,
+        echo=echo,
+        dial=dial,
+    )
+
+
+def test_in_memory_worker_tunnel(endpoint):
+    e = endpoint
+    with TestClient(e.app, headers=e.headers) as http:
+        with http.websocket_connect("/v2/gpu-instances/ssh-ready") as ws:
+            assert ws.receive_json() == {"ready": True}
+        with http.websocket_connect(PATH) as ws:
+            assert ws.receive_json() == dict(
+                TARGET, uid="first", ready=True, hostKey=KEY, cpu="1", memory="2Gi"
+            )
+            e.dial.assert_not_awaited()
+            ws.send_bytes(b"start")
+            ws.send_bytes(b"SSH-2.0-test\r\n")
+            assert ws.receive_bytes() == b"SSH-2.0-test\r\n"
+            e.dial.assert_awaited_once_with(TARGET["ip"])
+    assert not e.manager.connections()
+    assert not e.client.connections()
+    assert e.echo.closed
+
+
+def test_stale_pod_never_dialed(endpoint):
+    e = endpoint
+    with TestClient(e.app, headers=e.headers) as http:
+        with http.websocket_connect(PATH) as ws:
+            assert ws.receive_json()["uid"] == "first"
+            e.pod["metadata"]["uid"] = "replacement"
+            ws.send_bytes(b"start")
+            with pytest.raises(WebSocketDisconnect):
+                ws.receive_bytes()
+    e.dial.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "disabled",
+        "origin",
+        "query",
+        "token",
+        "org",
+        "cluster",
+        "key",
+        "offline",
+        "peer",
+        "phase",
+    ],
+)
+def test_rejected_before_upgrade(endpoint, monkeypatch, failure):
+    e = endpoint
+    path = PATH
+    if failure == "disabled":
+        monkeypatch.delenv("GPUSTACK_INSTANCE_SSH_POLICY_FILE")
+    elif failure == "origin":
+        e.headers["origin"] = "https://browser.invalid"
+    elif failure == "query":
+        path += "?ip=10.0.0.1"
+    elif failure == "token":
+        e.headers["authorization"] = "Bearer " + "0" * 64
+    elif failure == "org":
+        e.row.owner_principal_id = 5
+    elif failure == "cluster":
+        e.row.cluster_id = 8
+    elif failure == "key":
+        e.row.spec.ssh_public_keys = []
+    elif failure == "offline":
+        e.app.state.message_server_handler.connection_managers.clear()
+    elif failure == "peer":
+        e.manager.websocket.scope.clear()
+    elif failure == "phase":
+        e.row.status.phase = "Stopped"
+    with TestClient(e.app, headers=e.headers) as http:
+        with pytest.raises(WebSocketDisconnect):
+            with http.websocket_connect(path):
+                pytest.fail("accepted before checking identity")
+    e.dial.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_cancels_channels(endpoint):
+    e = endpoint
+    async with instance_stream(e.manager) as channel:
+        await channel.write(json.dumps(TARGET).encode())
+        assert json.loads(await channel.read(timeout=2))["ready"]
+        await e.client.close_instance_sessions()
+        assert await channel.read(timeout=2) == b""
+    assert not e.client.connections()
+    assert not e.manager.connections()
+
+
+@pytest.mark.asyncio
+async def test_buffer_limit():
+    wire = Wire()
+    wire.peer = ConnectionManager()
+    stream = InstanceStream(uuid4(), wire)
+    stream.set_connected()
+    await stream.handle_data(bytes(MAX_CHUNK + 1))
+    assert stream.closed
+    with pytest.raises(ConnectionError):
+        await stream.write(b"start")
+
+
+@pytest.mark.asyncio
+async def test_disabled_worker_does_not_acknowledge(endpoint, monkeypatch):
+    monkeypatch.delenv("GPUSTACK_INSTANCE_SSH_PREFIX")
+    with pytest.raises(Exception, match="Connection failed: unavailable"):
+        async with instance_stream(endpoint.manager):
+            pytest.fail("disabled worker accepted")
+    assert not endpoint.manager.connections()
+    assert not endpoint.client.connections()
+
+
+@pytest.mark.asyncio
+async def test_ready_channel_loses_worker_identity(endpoint, monkeypatch):
+    e = endpoint
+    ws = NS(app=e.app, headers=Headers(e.headers), query_params={})
+    policy = server.authorize(ws)
+    manager, target = await server.resolve(ws, policy, 21)
+    e.app.state.message_server_handler.connection_managers.clear()
+    monkeypatch.setattr(server.asyncio, "sleep", AsyncMock())
+    with pytest.raises(PermissionError):
+        await server._revalidate(ws, manager, target, policy, 21)
+
+
+def test_revoked_key_during_handshake_never_dialed(endpoint):
+    e = endpoint
+    with TestClient(e.app, headers=e.headers) as http:
+        with http.websocket_connect(PATH) as ws:
+            assert ws.receive_json()["uid"] == "first"
+            e.row.spec.ssh_public_keys[0].name = "cm-" + "b" * 32
+            ws.send_bytes(b"start")
+            ws.send_bytes(b"SSH-2.0-test\r\n")
+            with pytest.raises(WebSocketDisconnect):
+                ws.receive_bytes()
+    e.dial.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_worker_task_starts(endpoint):
+    client = endpoint.client
+    await client.dispatch(
+        ConnectRequestMessage(session_id=uuid4(), target_url=INSTANCE_CHANNEL)
+    )
+    await client.close_instance_sessions()
+    assert not client.connections()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_during_pod_recheck(endpoint, monkeypatch):
+    e = endpoint
+    checking, resume = asyncio.Event(), asyncio.Event()
+
+    async def observe(client, target):
+        if observe.calls:
+            checking.set()
+            await resume.wait()
+        observe.calls += 1
+        return worker.pod_identity(target, e.pod)
+
+    observe.calls = 0
+    monkeypatch.setattr(worker, "_observe", observe)
+    async with instance_stream(e.manager) as channel:
+        await channel.write(json.dumps(TARGET).encode())
+        assert json.loads(await channel.read(timeout=2))["ready"]
+        await channel.write(b"start")
+        await asyncio.wait_for(checking.wait(), 2)
+        await channel.close()
+        resume.set()
+        await asyncio.wait_for(
+            asyncio.gather(*e.client._instance_tasks, return_exceptions=True), 2
+        )
+    e.dial.assert_not_awaited()
+    assert not e.client.connections()
+
+
+def test_ambiguous_authorization_is_rejected(endpoint):
+    auth = endpoint.headers["authorization"].encode()
+    ws = NS(headers=Headers(raw=[(b"authorization", auth)] * 2), query_params={})
+    with pytest.raises(PermissionError):
+        server.authorize(ws)
+
+
+@pytest.mark.asyncio
+async def test_disconnect_before_ack_fails_without_handshake_timeout():
+    manager = ConnectionManager(NS(send_bytes=AsyncMock()))
+
+    async def disconnect(data):
+        msg = parse_message(data)
+        if isinstance(msg, ConnectRequestMessage):
+            await manager.dispatch(DisconnectMessage(session_id=msg.session_id))
+
+    manager.websocket.send_bytes.side_effect = disconnect
+    with pytest.raises(ConnectionError, match="disconnected"):
+        async with asyncio.timeout(1):
+            async with instance_stream(manager):
+                pytest.fail("no Worker acknowledged the request")
+    assert not manager.connections()
+
+
+@pytest.mark.asyncio
+async def test_replaced_worker_cannot_route_frames_or_unregister_new_link():
+    handler = MessageServerHandler(
+        listen_address="127.0.0.1", listen_port=0, proxy_port=0
+    )
+    uid = uuid4()
+    old_queue, current_queue = asyncio.Queue(), asyncio.Queue()
+    old = NS(accept=AsyncMock(), receive=old_queue.get, send_bytes=AsyncMock())
+    current = NS(accept=AsyncMock(), receive=current_queue.get, send_bytes=AsyncMock())
+
+    async def register(ws, cidr):
+        info = RegisteredClientInfo(client_id=uid, cidrs=[cidr])
+        task = asyncio.create_task(handler.handle_client_connection(ws, info))
+        await asyncio.sleep(0)
+        assert handler.connection_managers[uid].websocket is ws
+        return task
+
+    first = await register(old, "10.0.0.6/32")
+    old_manager = handler.connection_managers[uid]
+    stream = InstanceStream(uuid4(), old)
+    stream.set_connected()
+    old_manager.connections()[stream.session_id] = stream
+    second = await register(current, "10.0.0.7/32")
+    current_manager = handler.connection_managers[uid]
+    current_manager.dispatch = AsyncMock()
+    try:
+        frame = pack_message(DataMessage(session_id=uuid4(), data=b"late"))
+        await old_queue.put({"type": "websocket.receive", "bytes": frame})
+        await old_queue.put({"type": "websocket.disconnect"})
+        await asyncio.wait_for(first, 1)
+        current_manager.dispatch.assert_not_awaited()
+        assert handler.get_connection_manager("10.0.0.7") is current_manager
+        assert handler.get_connection_manager("10.0.0.6") is None
+        assert stream.closed
+        assert not old_manager.connections()
+    finally:
+        await current_queue.put({"type": "websocket.disconnect"})
+        await asyncio.wait_for(second, 1)
+    assert not handler.connection_managers

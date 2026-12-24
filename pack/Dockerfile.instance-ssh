@@ -19,6 +19,7 @@ for module in (
     "routes/routes.py",
     "websocket_proxy/connection_manager.py",
     "websocket_proxy/instance_edge.py",
+    "websocket_proxy/instance_pools.py",
     "websocket_proxy/instance_stream.py",
     "websocket_proxy/message_client.py",
     "websocket_proxy/message_server.py",

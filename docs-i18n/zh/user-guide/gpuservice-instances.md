@@ -281,9 +281,24 @@ docker run --network host --env-file edge.env \
   --host "${EDGE_BIND_IP:?}" --port 8443 --workers 1 --no-proxy-headers --no-access-log
 ```
 
+### 多集群共用入口 { #shared-ingress-for-multiple-clusters }
+
+同一 GPUStack Server 下的多个独立 Kubernetes 集群可以共用一个端口。沿用上面的独立入口命令，将应用换成 `gpustack.websocket_proxy.instance_pools:app`。保留 `--workers 1 --no-proxy-headers`，确保同一进程维护所有连接，并使用实际 TCP 来源做校验。将环境文件中的单池配置替换为 `GPUSTACK_INSTANCE_POOLS_FILE=/keys/pools.json`，按实际环境修改下例后只读挂载到 `/keys/pools.json`。
+
+```json
+{"gateway":"192.168.1.3","pools":[
+  {"cluster":4,"nodes":{"worker-a":"10.0.0.4"},"sources":["10.0.0.4"]},
+  {"cluster":5,"nodes":{"worker-b":"10.0.0.5"},"sources":["10.0.0.5"]}
+]}
+```
+
+* `nodes` 将 Worker 名称映射到注册的 IPv4 地址，`sources` 填入口在 NAT 后看到的来源地址。一个来源只能属于一个集群，网关需要独立来源。若多个集群共用一个出口地址，应分开监听。
+* 管理密钥仍放在 `/keys/management`。每个 `/keys/<集群 ID>/` 目录只读挂载匹配的 `policy.json` 和 `registration.sha256`。各池的 Worker 名称必须唯一，实例名前缀不得重叠。各池的注册令牌和网关凭据均须独立，网关按目标集群使用对应凭据。
+* 按上文保护 HTTP/WS 传输。修改策略或轮换凭据前先等会话结束，重启入口后逐池探测 `/v2/gpu-instances/ssh-ready`。确认原有实例可用后再开放新交付。
+
 ### 验证和回退 { #verify-and-roll-back }
 
-1. 执行 `uv run pytest -q tests/websocket_proxy/test_instance_ssh.py tests/websocket_proxy/test_instance_edge.py` 进行内存协议测试。
+1. 执行 `uv run pytest -q tests/websocket_proxy/test_instance_ssh.py tests/websocket_proxy/test_instance_edge.py tests/websocket_proxy/test_instance_pools.py` 进行内存协议测试。
 2. 从原管理 API 核对目标 Worker 为 Ready 且代理模式为 tunnel。网关用独立 Bearer 凭据访问 `/v2/gpu-instances/ssh-ready`。探测通过仅代表有一条 Worker 通道可用。
 3. 网关访问测试实例的 `/v2/gpu-instances/{id}/ssh-tunnel`，核对 Pod UID、地址、镜像、资源限制和 SSH 主机公钥，再发送二进制 `start`。GPUStack 复核目标，Worker 再查 Pod 后才连接。双方每 8 秒重新校验。分别验证 CPU 和整卡实例的 SSH 密码登录、WebShell、身份变更后拒绝连接、到期断连和回收。
 4. 回退时先暂停新交付，撤销授权并等待会话退出。恢复 Worker 原镜像和 Server 地址，再停独立入口，或恢复内嵌 Server 原镜像并撤下策略变量。确认没有依赖实例后，再移除专用凭据与准入规则。

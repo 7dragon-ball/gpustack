@@ -277,9 +277,24 @@ docker run --network host --env-file edge.env \
   --host "${EDGE_BIND_IP:?}" --port 8443 --workers 1 --no-proxy-headers --no-access-log
 ```
 
+### Shared ingress for multiple clusters
+
+For independent Kubernetes clusters on one GPUStack Server, use the separate ingress command above with `gpustack.websocket_proxy.instance_pools:app`. Keep `--workers 1 --no-proxy-headers` so the process owns every live link and checks the TCP peer. In the environment file, replace the single-pool settings with `GPUSTACK_INSTANCE_POOLS_FILE=/keys/pools.json`. Mount this example as `/keys/pools.json` after substituting your own values.
+
+```json
+{"gateway":"192.168.1.3","pools":[
+  {"cluster":4,"nodes":{"worker-a":"10.0.0.4"},"sources":["10.0.0.4"]},
+  {"cluster":5,"nodes":{"worker-b":"10.0.0.5"},"sources":["10.0.0.5"]}
+]}
+```
+
+* `nodes` maps Worker names to registered IPv4 addresses. `sources` lists the IPv4 peers seen after NAT. A source can belong to only one cluster. The gateway must have a separate address. If several pools share one translated source, use separate listeners.
+* Keep the management key in `/keys/management`. Under each `/keys/<cluster>/`, mount the matching `policy.json` and `registration.sha256` read-only. Give every pool unique Worker names, non-overlapping instance prefixes, a separate registration token and a separate gateway credential. The gateway uses the matching credential on each connection.
+* Protect HTTP/WS in transit as described above. Drain sessions before updating policies or rotating credentials, restart the ingress and probe `/v2/gpu-instances/ssh-ready` separately for each pool. Test the original instances before enabling new deliveries.
+
 ### Verify and roll back
 
-1. Run `uv run pytest -q tests/websocket_proxy/test_instance_ssh.py tests/websocket_proxy/test_instance_edge.py` for the in-memory checks.
+1. Run `uv run pytest -q tests/websocket_proxy/test_instance_ssh.py tests/websocket_proxy/test_instance_edge.py tests/websocket_proxy/test_instance_pools.py` for the in-memory checks.
 2. Check that the original API shows the expected Workers as Ready in tunnel mode. The gateway sends its own bearer credential to `/v2/gpu-instances/ssh-ready`. A positive probe confirms one Worker channel only.
 3. For a test instance, the gateway opens `/v2/gpu-instances/{id}/ssh-tunnel`, verifies the Pod UID, address, image, limits and SSH host key, then sends binary `start`. GPUStack rechecks the target and the Worker rechecks the Pod before dialing. Both revalidate every eight seconds. Test CPU and whole-device access, WebShell, SSH password login, rejection after identity changes, expiry and cleanup.
 4. To roll back, stop new deliveries, revoke access and drain sessions. Restore Worker images and the previous Server URL, then stop the separate ingress or restore the embedded Server image and unset the policy variable. Remove dedicated credentials and admission rules only after confirming no dependent instances remain.

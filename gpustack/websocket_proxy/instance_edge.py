@@ -103,7 +103,9 @@ async def _worker(state, auth):
     # Worker ownership and the local policy can change without a token rotation.
     rows = await _get(state, "/v2/workers", {"me": "true"}, auth)
     (row,) = rows["items"]
-    if row.get("me") is not True or not _member(state, row, _policy()):
+    if row.get("me") is not True or not _member(
+        state, row, getattr(state, "instance_ssh_policy", _policy)()
+    ):
         raise PermissionError()
     return row
 

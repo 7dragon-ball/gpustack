@@ -48,13 +48,19 @@ class TunnelTarget(NamedTuple):
 
 def authorize(ws: WebSocket) -> TunnelPolicy:
     """Authenticate the private gateway against its current on-disk policy."""
+    state = getattr(getattr(ws, "app", None), "state", None)
+    load_policy = getattr(state, "instance_ssh_policy", None)
     path = os.getenv("GPUSTACK_INSTANCE_SSH_POLICY_FILE")
-    if not path or "origin" in ws.headers or ws.query_params:
+    if (not load_policy and not path) or "origin" in ws.headers or ws.query_params:
         raise PermissionError()
     values = ws.headers.getlist("authorization")
     if len(values) != 1 or not re.fullmatch(r"Bearer [a-f0-9]{64}", values[0]):
         raise PermissionError()
-    policy = TunnelPolicy.model_validate_json(Path(path).read_bytes())
+    policy = (
+        load_policy()
+        if load_policy
+        else TunnelPolicy.model_validate_json(Path(path).read_bytes())
+    )
     digest = hashlib.sha256(values[0][7:].encode()).hexdigest()
     if not secrets.compare_digest(policy.token_sha256, digest):
         raise PermissionError()

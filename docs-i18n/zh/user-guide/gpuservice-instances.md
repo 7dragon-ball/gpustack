@@ -293,8 +293,10 @@ docker run --network host --env-file edge.env \
 ```
 
 * `nodes` 将 Worker 名称映射到注册的 IPv4 地址，`sources` 填入口在 NAT 后看到的来源地址。一个来源只能属于一个集群，网关需要独立来源。若多个集群共用一个出口地址，应分开监听。
-* 管理密钥仍放在 `/keys/management`。每个 `/keys/<集群 ID>/` 目录只读挂载匹配的 `policy.json` 和 `registration.sha256`。各池的 Worker 名称必须唯一，实例名前缀不得重叠。各池的注册令牌和网关凭据均须独立，网关按目标集群使用对应凭据。
+* 管理密钥仍放在 `/keys/management`。每个 `/keys/<集群 ID>/` 目录只读挂载匹配的 `policy.json` 和 `registration.sha256`。同一 Server 下各池的 Worker 名称和注册 IPv4 地址都必须唯一，实例名前缀不得重叠。各池的注册令牌和网关凭据均须独立，网关按目标集群使用对应凭据。
 * 按上文保护 HTTP/WS 传输。修改策略或轮换凭据前先等会话结束，重启入口后逐池探测 `/v2/gpu-instances/ssh-ready`。确认原有实例可用后再开放新交付。
+
+当 Worker 正常结束单个终端通道时，网关最多有 5 秒接收剩余输出。Worker 连接中断或被替换时，旧连接上的实例会话立即失效。待 Worker 重连后，请重新打开 SSH 或 WebShell。
 
 ### 验证和回退 { #verify-and-roll-back }
 

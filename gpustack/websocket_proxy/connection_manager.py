@@ -42,6 +42,7 @@ class ConnectionManager:
         ] = None,
     ) -> None:
         self.websocket = websocket
+        self._instance_retired = False
         self._connections: Dict[uuid.UUID, TunnelConnection] = {}
 
     async def _send_to_websocket(self, data: bytes) -> None:
@@ -115,8 +116,22 @@ class ConnectionManager:
         """Get all connections"""
         return self._connections
 
+    def register_instance(self, channel: InstanceStream) -> None:
+        """Refuse a stale manager selected before a Worker link replacement."""
+        if self._instance_retired:
+            raise ConnectionError("Worker link is no longer current")
+        self._connections[channel.session_id] = channel
+
+    def retire_instance_sessions(self) -> None:
+        """Stop instance traffic before publishing a replacement Worker link."""
+        self._instance_retired = True
+        for channel in self._connections.values():
+            if isinstance(channel, InstanceStream):
+                channel.abort()
+
     async def close_instance_sessions(self) -> None:
         """Wake all instance streams bound to this exact Worker connection."""
+        self.retire_instance_sessions()
         for sid, channel in list(self._connections.items()):
             if isinstance(channel, InstanceStream):
                 self.pop_connection(sid)
@@ -139,8 +154,12 @@ class ConnectionManager:
         elif isinstance(msg, DataMessage):
             await connection.handle_data(msg.data)
         elif isinstance(msg, DisconnectMessage):
-            connection = self.pop_connection(msg.session_id)
-            if connection:
+            if isinstance(connection, InstanceStream):
+                # Keep the stream owned by this link until its context exits.
+                # Link retirement must still be able to abort a pending drain.
+                connection.worker_disconnected()
+            elif connection:
+                self.pop_connection(msg.session_id)
                 await connection.close()
 
 

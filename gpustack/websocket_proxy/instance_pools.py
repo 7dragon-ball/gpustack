@@ -72,6 +72,7 @@ class SharedIngress:
     def configure(self, config: Settings) -> None:
         gateway = str(IPv4Address(config.gateway))
         workers, gateways = {}, {}
+        routes = set()
         ids, credentials, prefixes, nodes = set(), set(), set(), set()
         for pool in config.pools:
             child = _child(pool, gateway)
@@ -90,8 +91,12 @@ class SharedIngress:
                 )
             ):
                 raise ValueError("Conflicting instance pool identity")
+            # The upstream server has one /32 route registry across all pools.
             for address in state.nodes.values():
-                IPv4Address(address)
+                route = IPv4Address(address)
+                if route in routes:
+                    raise ValueError("Duplicate Worker host route")
+                routes.add(route)
             for addr in pool.sources:
                 source = str(IPv4Address(addr))
                 if source == gateway or source in workers:

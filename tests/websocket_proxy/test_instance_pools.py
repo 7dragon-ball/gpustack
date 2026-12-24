@@ -96,6 +96,13 @@ class SharedIngressTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.app.configure(self.config)
 
+    def test_duplicate_worker_host_routes(self):
+        for i in (0, 1):
+            with self.subTest(pool=i):
+                with patch.dict(self.config.pools[i].nodes, another="10.0.0.4"):
+                    with self.assertRaisesRegex(ValueError, "Duplicate Worker host"):
+                        self.app.configure(self.config)
+
     def test_credential_reuse(self):
         path = self.config.pools[1].directory() / "registration.sha256"
         for token in ("reg4", "4" * 64, "5" * 64):

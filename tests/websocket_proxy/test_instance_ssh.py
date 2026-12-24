@@ -29,6 +29,7 @@ from gpustack.websocket_proxy.instance_stream import (
 )
 from gpustack.websocket_proxy.message import (
     ConnectRequestMessage,
+    ConnectResponseMessage,
     DataMessage,
     DisconnectMessage,
     RegisteredClientInfo,
@@ -473,6 +474,7 @@ async def test_replaced_worker_cannot_route_frames_or_unregister_new_link():
     second = await register(current, "10.0.0.7/32")
     current_manager = handler.connection_managers[uid]
     current_manager.dispatch = AsyncMock()
+    retired_before_old_socket_closed = stream.closed
     try:
         frame = pack_message(DataMessage(session_id=uuid4(), data=b"late"))
         await old_queue.put({"type": "websocket.receive", "bytes": frame})
@@ -481,9 +483,81 @@ async def test_replaced_worker_cannot_route_frames_or_unregister_new_link():
         current_manager.dispatch.assert_not_awaited()
         assert handler.get_connection_manager("10.0.0.7") is current_manager
         assert handler.get_connection_manager("10.0.0.6") is None
-        assert stream.closed
+        assert retired_before_old_socket_closed
         assert not old_manager.connections()
     finally:
         await current_queue.put({"type": "websocket.disconnect"})
         await asyncio.wait_for(second, 1)
     assert not handler.connection_managers
+
+
+@pytest.mark.asyncio
+async def test_worker_eof_preserves_queued_terminal_output():
+    manager = ConnectionManager(NS(send_bytes=AsyncMock()))
+
+    async def acknowledge(data):
+        msg = parse_message(data)
+        assert isinstance(msg, ConnectRequestMessage)
+        await manager.dispatch(
+            ConnectResponseMessage(session_id=msg.session_id, success=True)
+        )
+
+    manager.websocket.send_bytes.side_effect = acknowledge
+    gateway = NS(send_bytes=AsyncMock(), receive_bytes=AsyncMock(return_value=b"input"))
+    async with instance_stream(manager) as stream:
+        sid = stream.session_id
+        # DATA and DISCONNECT can arrive in one receive loop tick. The gateway
+        # can also have input in flight when it receives the last output.
+        for chunk in (b"last line", b"exit status"):
+            await manager.dispatch(DataMessage(session_id=sid, data=chunk))
+        await manager.dispatch(DisconnectMessage(session_id=sid))
+        async with asyncio.timeout(1):
+            await server.run_until_closed(
+                server._forward_to_worker(gateway, stream),
+                server._forward_to_gateway(gateway, stream),
+                stream.wait_closed(),
+            )
+        assert [c.args[0] for c in gateway.send_bytes.await_args_list] == [
+            b"last line",
+            b"exit status",
+        ]
+    assert not manager.connections()
+    manager.websocket.send_bytes.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_eof", [False, True])
+async def test_lost_worker_does_not_drain_stale_data_or_allow_new_channels(after_eof):
+    manager = ConnectionManager(NS(send_bytes=AsyncMock()))
+    sid = uuid4()
+    stream = InstanceStream(sid, manager.websocket)
+    stream.set_connected()
+    manager.connections()[sid] = stream
+    reader = asyncio.create_task(stream.read())
+    await asyncio.sleep(0)
+    await stream.handle_data(b"unverified")
+    if after_eof:
+        await manager.dispatch(DisconnectMessage(session_id=sid))
+    await manager.close_instance_sessions()
+    assert await asyncio.wait_for(reader, timeout=1) == b""
+    assert await stream.read() == b""
+    # The resolver may have selected the old manager just before replacement.
+    manager.websocket.send_bytes.reset_mock()
+    with pytest.raises(ConnectionError):
+        async with asyncio.timeout(0.5):
+            async with instance_stream(manager):
+                pytest.fail("retired worker accepted")
+    manager.websocket.send_bytes.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_worker_eof_bounds_drain_for_blocked_gateway(monkeypatch):
+    monkeypatch.setattr("gpustack.websocket_proxy.instance_stream.DRAIN_TIMEOUT", 0)
+    stream = InstanceStream(uuid4(), NS(send_bytes=AsyncMock()))
+    stream.set_connected()
+    await stream.handle_data(b"last line")
+    stream.worker_disconnected()
+    await asyncio.wait_for(stream.wait_closed(), timeout=1)
+    assert await stream.read() == b""
+    await stream.close()
+    stream.websocket.send_bytes.assert_not_awaited()

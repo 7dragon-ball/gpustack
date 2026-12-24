@@ -294,6 +294,9 @@ async def _link(ws, state, auth, worker):
         # its worker_uuid before it accepts this connection.
         await ws.accept()
         manager = ConnectionManager(ws)
+        previous = state.links.get(node)
+        if previous is not None:
+            previous[1].retire_instance_sessions()
         state.links[node] = (uid, manager)
         logger.info("Worker connected: %s", node)
         try:

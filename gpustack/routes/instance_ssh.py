@@ -155,6 +155,10 @@ async def _forward_to_gateway(ws, stream):
 
 async def _forward_to_worker(ws, stream):
     while data := await ws.receive_bytes():
+        if stream.disconnected.is_set():
+            # Let the output pump finish sending queued data after Worker EOF.
+            await stream.wait_closed()
+            return
         if len(data) > MAX_CHUNK:
             raise PermissionError()
         await stream.write(data)

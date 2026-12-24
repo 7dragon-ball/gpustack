@@ -289,8 +289,10 @@ For independent Kubernetes clusters on one GPUStack Server, use the separate ing
 ```
 
 * `nodes` maps Worker names to registered IPv4 addresses. `sources` lists the IPv4 peers seen after NAT. A source can belong to only one cluster. The gateway must have a separate address. If several pools share one translated source, use separate listeners.
-* Keep the management key in `/keys/management`. Under each `/keys/<cluster>/`, mount the matching `policy.json` and `registration.sha256` read-only. Give every pool unique Worker names, non-overlapping instance prefixes, a separate registration token and a separate gateway credential. The gateway uses the matching credential on each connection.
+* Keep the management key in `/keys/management`. Under each `/keys/<cluster>/`, mount the matching `policy.json` and `registration.sha256` read-only. Worker names and registered IPv4 addresses must each be unique across all pools on the same Server. Give every pool non-overlapping instance prefixes, a separate registration token and a separate gateway credential. The gateway uses the matching credential on each connection.
 * Protect HTTP/WS in transit as described above. Drain sessions before updating policies or rotating credentials, restart the ingress and probe `/v2/gpu-instances/ssh-ready` separately for each pool. Test the original instances before enabling new deliveries.
+
+On normal channel EOF, the gateway has up to five seconds to receive buffered output. If the Worker connection drops or is replaced, its instance sessions end immediately. Open a new SSH or WebShell session after the Worker reconnects.
 
 ### Verify and roll back
 

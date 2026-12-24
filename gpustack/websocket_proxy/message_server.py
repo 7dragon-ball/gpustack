@@ -441,6 +441,8 @@ class MessageServerHandler:
             return False
 
         self._cidr_registry.remove_client(client_id)
+        if connection_manager is not None:
+            connection_manager.retire_instance_sessions()
         # Advance the generation so the socket's own disconnect path treats
         # its callback as stale: the client is gone on purpose, and writing
         # its state back to the database would resurrect a deleted worker.
@@ -615,6 +617,9 @@ class MessageServerHandler:
         socket_list = client_info.unix_sockets
 
         reconnecting = client_id in self.client_registry
+        previous = self.connection_managers.get(client_id)
+        if previous is not None:
+            previous.retire_instance_sessions()
         connection_manager = ConnectionManager(websocket)
         self.connection_managers[client_id] = connection_manager
 
@@ -735,6 +740,7 @@ class MessageServerHandler:
             # owns the routes, registry entry and disconnect callback.
             manager = self.connection_managers.get(client_id)
             if manager is not None and manager.websocket is websocket:
+                manager.retire_instance_sessions()
                 await self._unregister_client(client_id, generation)
 
     async def _unregister_client(self, client_id: uuid.UUID, generation: int) -> None:

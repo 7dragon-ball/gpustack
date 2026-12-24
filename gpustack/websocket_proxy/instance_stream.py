@@ -10,6 +10,7 @@ from .message import ConnectRequestMessage, pack_message
 
 INSTANCE_CHANNEL = "instance-ssh"
 MAX_CHUNK = 65536
+DRAIN_TIMEOUT = 5.0
 
 
 class InstanceStream(TunnelConnection):
@@ -19,13 +20,15 @@ class InstanceStream(TunnelConnection):
         super().__init__(session_id, websocket)
         self._closed = asyncio.Event()
         self.disconnected = asyncio.Event()
+        self._disconnect_sent = False
+        self._drain_timer = None
 
     @property
     def closed(self) -> bool:
         return self._closed.is_set()
 
     async def handle_data(self, data: bytes) -> None:
-        if self.closed:
+        if self.closed or self.disconnected.is_set():
             return
         if len(data) > MAX_CHUNK or self._response_queue.qsize() >= 32:
             await self.close()
@@ -33,27 +36,52 @@ class InstanceStream(TunnelConnection):
         await super().handle_data(data)
 
     async def write(self, data: bytes) -> None:
-        if self.closed or len(data) > MAX_CHUNK:
+        if self.closed or self.disconnected.is_set() or len(data) > MAX_CHUNK:
             raise ConnectionError()
         await super().write(data)
 
     async def read(self, _n: int = -1, timeout: float = 3000.0) -> bytes:
-        if self.closed:
+        if self.closed or (self.disconnected.is_set() and self._response_queue.empty()):
             return b""
-        return await super().read(_n, timeout)
+        data = await super().read(_n, timeout)
+        # A replacement link can invalidate a reader already waiting on get().
+        return b"" if self.closed else data
 
     async def wait_closed(self) -> None:
         """Wake a session even when a pump is blocked sending to its peer."""
         await self._closed.wait()
 
-    async def close(self) -> None:
+    def abort(self) -> None:
+        """Invalidate the channel immediately, without waiting for socket I/O."""
+        if self._drain_timer is not None:
+            self._drain_timer.cancel()
+            self._drain_timer = None
         if self.closed:
-            self.disconnected.set()
             return
         self._closed.set()
         if self.is_pending:
             self.connect_result.set_result(False)
-        await super().close()
+        self._response_queue.put_nowait(b"")
+
+    def worker_disconnected(self) -> None:
+        """Deliver the Worker's EOF after its last DATA frame, in wire order."""
+        if self.disconnected.is_set():
+            return
+        self.disconnected.set()
+        if not self.is_connected:
+            self.abort()
+        elif not self.closed:
+            self._response_queue.put_nowait(b"")
+            # Bound the drain if the gateway has stopped reading entirely.
+            self._drain_timer = asyncio.get_running_loop().call_later(
+                DRAIN_TIMEOUT, self.abort
+            )
+
+    async def close(self) -> None:
+        self.abort()
+        if not self._disconnect_sent and not self.disconnected.is_set():
+            self._disconnect_sent = True
+            await super().close()
 
 
 @asynccontextmanager
@@ -63,13 +91,15 @@ async def instance_stream(manager) -> AsyncIterator[InstanceStream]:
         raise ConnectionError()
     sid = uuid4()
     channel = InstanceStream(sid, manager.websocket)
-    manager.connections()[sid] = channel
+    manager.register_instance(channel)
 
     async def handshake():
+        if channel.closed:
+            raise ConnectionError("Worker disconnected before handshake")
         pending = channel.connect_result
         msg = ConnectRequestMessage(session_id=sid, target_url=INSTANCE_CHANNEL)
         await manager._send_to_websocket(pack_message(msg))
-        if not await pending or channel.closed:
+        if not await pending or channel.closed or channel.disconnected.is_set():
             raise ConnectionError("Worker disconnected during handshake")
 
     try:

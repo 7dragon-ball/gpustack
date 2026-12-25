@@ -5,7 +5,6 @@ Connection Managers - Handle tunnel connections lifecycle
 
 import asyncio
 import logging
-import os
 import urllib.parse
 import uuid
 from typing import Optional, Dict, TYPE_CHECKING, Union, Protocol
@@ -16,7 +15,6 @@ if TYPE_CHECKING:
     from starlette.websockets import WebSocket as StarletteWebSocket
 
 from .connection import TunnelConnection, IOConnection, AsyncIOConnection, tunnel
-from .instance_stream import INSTANCE_CHANNEL, InstanceStream
 from .message import (
     SessionBaseMessage,
     ConnectRequestMessage,
@@ -42,7 +40,6 @@ class ConnectionManager:
         ] = None,
     ) -> None:
         self.websocket = websocket
-        self._instance_retired = False
         self._connections: Dict[uuid.UUID, TunnelConnection] = {}
 
     async def _send_to_websocket(self, data: bytes) -> None:
@@ -116,27 +113,6 @@ class ConnectionManager:
         """Get all connections"""
         return self._connections
 
-    def register_instance(self, channel: InstanceStream) -> None:
-        """Refuse a stale manager selected before a Worker link replacement."""
-        if self._instance_retired:
-            raise ConnectionError("Worker link is no longer current")
-        self._connections[channel.session_id] = channel
-
-    def retire_instance_sessions(self) -> None:
-        """Stop instance traffic before publishing a replacement Worker link."""
-        self._instance_retired = True
-        for channel in self._connections.values():
-            if isinstance(channel, InstanceStream):
-                channel.abort()
-
-    async def close_instance_sessions(self) -> None:
-        """Wake all instance streams bound to this exact Worker connection."""
-        self.retire_instance_sessions()
-        for sid, channel in list(self._connections.items()):
-            if isinstance(channel, InstanceStream):
-                self.pop_connection(sid)
-                await channel.close()
-
     async def dispatch(self, msg: SessionBaseMessage) -> None:
         """Dispatch message to appropriate handler based on message type"""
         connection = self.get_connection(msg.session_id)
@@ -154,12 +130,8 @@ class ConnectionManager:
         elif isinstance(msg, DataMessage):
             await connection.handle_data(msg.data)
         elif isinstance(msg, DisconnectMessage):
-            if isinstance(connection, InstanceStream):
-                # Keep the stream owned by this link until its context exits.
-                # Link retirement must still be able to abort a pending drain.
-                connection.worker_disconnected()
-            elif connection:
-                self.pop_connection(msg.session_id)
+            connection = self.pop_connection(msg.session_id)
+            if connection:
                 await connection.close()
 
 
@@ -188,7 +160,6 @@ class ClientConnectionManager:
         self.websocket = websocket
         self._connections: Dict[uuid.UUID, TunnelConnection] = {}
         self._tasks: set[asyncio.Task] = set()
-        self._instance_tasks: set[asyncio.Task] = set()
 
     async def _send_to_websocket(self, data: bytes) -> None:
         """Send data to WebSocket, compatible with Starlette and websockets library"""
@@ -217,9 +188,6 @@ class ClientConnectionManager:
         connection = self.get_connection(msg.session_id)
 
         if isinstance(msg, ConnectRequestMessage):
-            if msg.target_url == INSTANCE_CHANNEL:
-                await self._start_instance(msg)
-                return
             await self.handle_client_connect_request(msg)
         elif isinstance(msg, DataMessage):
             if connection:
@@ -228,55 +196,6 @@ class ClientConnectionManager:
             connection = self.pop_connection(msg.session_id)
             if connection:
                 await connection.close()
-
-    async def _start_instance(self, msg: ConnectRequestMessage) -> None:
-        # Reserve the session before acknowledging it. Slow Kubernetes reads
-        # must run outside the dispatch loop shared by all Worker streams.
-        sid = msg.session_id
-        if (
-            sid in self._connections
-            or len(self._instance_tasks) >= 64
-            or not os.getenv("GPUSTACK_INSTANCE_SSH_PREFIX")
-            or not os.getenv("GPUSTACK_INSTANCE_SSH_NAMESPACE")
-            or not os.getenv("GPUSTACK_RUNTIME_KUBERNETES_NODE_NAME")
-        ):
-            reply = ConnectResponseMessage(
-                session_id=sid, success=False, error="unavailable"
-            )
-            await self._send_to_websocket(pack_message(reply))
-            return
-        channel = InstanceStream(sid, self.websocket)
-        channel.set_connected()
-        self._connections[sid] = channel
-
-        async def serve():
-            try:
-                from gpustack.worker.instance_ssh import serve_instance
-
-                reply = ConnectResponseMessage(session_id=sid, success=True)
-                await self._send_to_websocket(pack_message(reply))
-                await serve_instance(channel)
-            except Exception:
-                logger.debug("Instance SSH channel closed: %s", sid)
-            finally:
-                await channel.close()
-
-        def finished(task):
-            # A task cancelled before its first turn never enters serve().
-            if self.get_connection(sid) is channel:
-                self.pop_connection(sid)
-            self._instance_tasks.discard(task)
-
-        task = asyncio.create_task(serve())
-        self._instance_tasks.add(task)
-        task.add_done_callback(finished)
-
-    async def close_instance_sessions(self) -> None:
-        """Release Pod connections belonging to this Worker WebSocket."""
-        tasks = list(self._instance_tasks)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def handle_client_connect_request(self, msg: ConnectRequestMessage) -> None:
         """Handle CONNECT_REQUEST: establish connection and respond"""

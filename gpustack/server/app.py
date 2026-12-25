@@ -25,7 +25,11 @@ from gpustack.server.assistant_mcp import AssistantMCP
 from gpustack.utils.forwarded import ForwardedHostPortMiddleware
 from gpustack.security import JWTManager
 from gpustack.gateway.utils import worker_websocket_connect_callback
-from gpustack.websocket_proxy.message_server import MessageServerHandler
+
+# ComputeMaster retires SSH sessions when a Worker link changes.
+# https://github.com/7dragon-ball/gpustack/pull/1
+# from gpustack.websocket_proxy.message_server import MessageServerHandler
+from gpustack.fork.message_server import MessageServerHandler
 
 
 from gpustack.extension import (

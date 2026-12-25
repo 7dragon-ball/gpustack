@@ -229,6 +229,14 @@ GPU 服务提供查看日志、查看事件、停止/启动和删除等实例操
 
 本仓库为 GPUStack v2.3.1 的 Kubernetes GPU Service Linux 实例提供可选的 SSH 通道，默认关闭。ComputeMaster 负责用户认证、密码重置、租期、WebShell 和审计。网关连接 GPUStack 的私有 WebSocket，Worker 复用已有的 `/connect` 回连，访问指定 Pod 的 22 端口。无需宿主机 SSH 账号、Pod 公网端口或每台节点单独部署 Relay。
 
+### 维护 fork { #maintaining-the-fork }
+
+新增功能放在独立文件中。ComputeMaster 需要改变上游方法的行为时，只把需要定制的方法复制到 `gpustack/fork/` 的子类中修改，普通请求继续调用上游实现。在接入点注释保留原导入，写明切换原因并附跟踪链接。上游自身的小缺陷可在原处最小修改，注明原因及问题单链接。
+
+服务端和 Worker 分别在 `server/app.py` 和 `worker/worker.py` 切换导入，在 `routes/routes.py` 注册私有路由。离线扩展保留上游 `websocket_proxy/` 下的 `connection_manager.py`、`message_client.py` 和 `message_server.py`。如果导入位置缺失或重复，构建会在写入文件前停止。
+
+升级时逐项对照新版的 `MessageClient.run`、`MessageServerHandler.handle_client_connection` 和 `handle_client`，重点核对 TLS、路由归属、重连代次及释放回调。检查两个入口后重跑隧道和离线安装测试。
+
 ### 构建和部署方式 { #build-and-choose-a-deployment }
 
 在本仓库根目录为各目标架构分别构建镜像。使用未安装此扩展的 GPUStack v2.3.1 基础镜像。构建时保留原启动入口与 API 路由，安装隧道模块并追加两条私有 WebSocket 路由。离线构建时提前准备对应架构的基础镜像和 Dockerfile 前端，通过 `--build-arg GPUSTACK_IMAGE=...` 指定本地基础镜像。
@@ -304,7 +312,7 @@ SSH 握手完成后，实例隧道不会因终端空闲或仅单向传输而读�
 
 ### 验证和回退 { #verify-and-roll-back }
 
-1. 执行 `uv run pytest -q tests/websocket_proxy/test_instance_ssh.py tests/websocket_proxy/test_instance_edge.py tests/websocket_proxy/test_instance_http.py tests/websocket_proxy/test_instance_pools.py` 进行内存协议测试。
+1. 执行 `uv run pytest -q tests/websocket_proxy/test_instance_*.py tests/pack/test_instance_ssh_overlay.py` 进行内存协议测试。
 2. 从原管理 API 核对目标 Worker 为 Ready 且代理模式为 tunnel。网关用独立 Bearer 凭据访问 `/v2/gpu-instances/ssh-ready`。探测通过仅代表有一条 Worker 通道可用。
 3. 网关访问测试实例的 `/v2/gpu-instances/{id}/ssh-tunnel`，核对 Pod UID、地址、镜像、资源限制和 SSH 主机公钥，再发送二进制 `start`。GPUStack 复核目标，Worker 再查 Pod 后才连接。双方每 8 秒重新校验。分别验证 CPU 和整卡实例的 SSH 密码登录、WebShell、身份变更后拒绝连接、到期断连和回收。
 4. 回退时先暂停新交付，撤销授权并等待会话退出。恢复 Worker 原镜像和 Server 地址，再停独立入口，或恢复内嵌 Server 原镜像并撤下策略变量。确认没有依赖实例后，再移除专用凭据与准入规则。

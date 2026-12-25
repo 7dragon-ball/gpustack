@@ -19,7 +19,7 @@ from gpustack.schemas.gpu_instances import GPUInstance
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.server.db import async_session
-from gpustack.websocket_proxy.connection_manager import ConnectionManager
+from gpustack.fork.connection_manager import ConnectionManager
 from gpustack.websocket_proxy.instance_stream import (
     MAX_CHUNK,
     instance_stream,

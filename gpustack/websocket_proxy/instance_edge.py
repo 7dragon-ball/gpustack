@@ -27,7 +27,7 @@ from gpustack.logging import setup_logging
 from gpustack.routes.instance_ssh import TunnelPolicy, router, target_for
 from gpustack.routes.routes import SYSTEM_ROUTES, api_router
 from gpustack.schemas.gpu_instances import GPUInstance, GPUInstancePublic
-from gpustack.websocket_proxy.connection_manager import ConnectionManager
+from gpustack.fork.connection_manager import ConnectionManager
 from gpustack.websocket_proxy.instance_stream import run_until_closed
 from gpustack.websocket_proxy.message import PROTOCOL_VERSION, BinaryType, parse_message
 

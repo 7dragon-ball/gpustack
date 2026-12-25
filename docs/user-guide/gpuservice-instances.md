@@ -225,6 +225,14 @@ Click `Delete` to delete an instance and release all of its resources.
 
 This fork adds an optional SSH transport for Kubernetes GPU Service instances on GPUStack v2.3.1. ComputeMaster owns user authentication, password rotation, lease expiry, WebShell and audit. Its gateway connects to a private WebSocket on GPUStack. The Worker reuses its outbound `/connect` session to reach port 22 on the selected Pod. This path needs no node SSH account, public Pod port or per-node relay.
 
+### Maintaining the fork
+
+Keep new behavior in dedicated modules. When ComputeMaster needs different behavior from an upstream method, override that method in `gpustack/fork/` and delegate ordinary operations to the upstream class. Leave the original import commented at the integration point with the reason and a tracking link. For a small upstream defect, make a minimal inline fix with a comment and an issue link.
+
+The two product entry points are `server/app.py` and `worker/worker.py`. The private routes are registered in `routes/routes.py`. The overlay keeps the original `websocket_proxy/connection_manager.py`, `message_client.py` and `message_server.py` intact. A missing or ambiguous import stops the build before any files are changed.
+
+When upgrading, compare the fork overrides of `MessageClient.run`, `MessageServerHandler.handle_client_connection` and `handle_client` with the new release. Pay particular attention to TLS, claim checks, reconnect generations and release callbacks. Verify both entry points and rerun the tunnel and overlay tests.
+
 ### Build and choose a deployment
 
 Build for each target architecture from the root of the fork. Use an unmodified GPUStack v2.3.1 image as the base. The overlay retains its entrypoint and API routes, installs the tunnel modules and registers only the two private WebSocket routes. For an offline build, preload the Dockerfile frontend and matching base image. Pass the local base image reference with `--build-arg GPUSTACK_IMAGE=...`.
@@ -300,7 +308,7 @@ After the SSH handshake, an idle or one-way terminal has no read deadline in the
 
 ### Verify and roll back
 
-1. Run `uv run pytest -q tests/websocket_proxy/test_instance_ssh.py tests/websocket_proxy/test_instance_edge.py tests/websocket_proxy/test_instance_http.py tests/websocket_proxy/test_instance_pools.py` for the in-memory checks.
+1. Run `uv run pytest -q tests/websocket_proxy/test_instance_*.py tests/pack/test_instance_ssh_overlay.py` for the in-memory checks.
 2. Check that the original API shows the expected Workers as Ready in tunnel mode. The gateway sends its own bearer credential to `/v2/gpu-instances/ssh-ready`. A positive probe confirms one Worker channel only.
 3. For a test instance, the gateway opens `/v2/gpu-instances/{id}/ssh-tunnel`, verifies the Pod UID, address, image, limits and SSH host key, then sends binary `start`. GPUStack rechecks the target and the Worker rechecks the Pod before dialing. Both revalidate every eight seconds. Test CPU and whole-device access, WebShell, SSH password login, rejection after identity changes, expiry and cleanup.
 4. To roll back, stop new deliveries, revoke access and drain sessions. Restore Worker images and the previous Server URL, then stop the separate ingress or restore the embedded Server image and unset the policy variable. Remove dedicated credentials and admission rules only after confirming no dependent instances remain.

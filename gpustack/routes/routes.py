@@ -686,8 +686,8 @@ api_router.include_router(
     include_in_schema=True,
 )
 
-# This service-to-service WebSocket uses an explicit deployment capability
-# with its own cluster, organization, namespace and instance prefix.
+# ComputeMaster isolates instance SSH from the management API.
+# https://github.com/7dragon-ball/gpustack/pull/1
 api_router.include_router(
     instance_ssh_router,
     prefix=f"{versioned_prefix}/gpu-instances",

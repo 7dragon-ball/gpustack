@@ -17,7 +17,7 @@ from starlette.datastructures import Headers
 from starlette.websockets import WebSocketDisconnect
 
 from gpustack.routes import instance_ssh as server
-from gpustack.websocket_proxy.connection_manager import (
+from gpustack.fork.connection_manager import (
     ClientConnectionManager,
     ConnectionManager,
 )
@@ -36,7 +36,7 @@ from gpustack.websocket_proxy.message import (
     pack_message,
     parse_message,
 )
-from gpustack.websocket_proxy.message_server import MessageServerHandler
+from gpustack.fork.message_server import MessageServerHandler
 from gpustack.worker import instance_ssh as worker
 
 TARGET = dict(

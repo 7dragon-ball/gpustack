@@ -15,7 +15,6 @@ from typing import List, Optional
 from gpustack.ssl_context import make_ssl_context
 
 # Keep heartbeat and reconnect handling in the Worker loop for SSH links.
-# https://github.com/7dragon-ball/gpustack/pull/2
 # from .connection_manager import ClientConnectionManager
 from gpustack.fork.connection_manager import ClientConnectionManager
 from .message import (

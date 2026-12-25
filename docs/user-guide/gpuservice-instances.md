@@ -227,7 +227,7 @@ This fork provides an optional SSH transport for Kubernetes GPU Service instance
 
 ### Maintaining the fork
 
-Keep new behavior in dedicated modules. When ComputeMaster needs different behavior from an upstream method, override that method in `gpustack/fork/` and delegate ordinary operations to the upstream class. Leave the original import commented at the integration point with the reason and a tracking link. For a small upstream defect, make a minimal inline fix with a comment and an issue link.
+Keep new behavior in dedicated modules. When ComputeMaster needs different behavior from an upstream method, override that method in `gpustack/fork/` and delegate ordinary operations to the upstream class. Keep the original import commented out at the integration point and explain why the override is needed. For a small upstream defect, make a minimal inline fix and explain the behavior it protects. Put issue and PR links in the pull request description.
 
 The source build selects the connection managers in `gpustack/fork/connection_manager.py` from `websocket_proxy/message_client.py` and `websocket_proxy/message_server.py`. It keeps the native heartbeat, registration guard and Worker deletion flow. Replacing or releasing a link immediately revokes its SSH streams under the same ownership check. Ordinary sessions use the original dispatch and teardown. The private routes are registered in `routes/routes.py`.
 

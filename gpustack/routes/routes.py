@@ -713,7 +713,6 @@ api_router.include_router(
 )
 
 # ComputeMaster isolates instance SSH from the management API.
-# https://github.com/7dragon-ball/gpustack/pull/1
 api_router.include_router(
     instance_ssh_router,
     prefix=f"{versioned_prefix}/gpu-instances",

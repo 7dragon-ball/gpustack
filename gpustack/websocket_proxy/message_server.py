@@ -17,7 +17,6 @@ from fastapi import WebSocket, Depends, APIRouter
 from websockets.asyncio.client import connect as ws_connect
 
 # Keep the Server's claim checks, heartbeats and peer updates for SSH links.
-# https://github.com/7dragon-ball/gpustack/pull/2
 # from .connection_manager import ConnectionManager, RemoteConnectionManager
 from gpustack.fork.connection_manager import ConnectionManager
 from .connection_manager import RemoteConnectionManager

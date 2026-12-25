@@ -231,7 +231,7 @@ GPU 服务提供查看日志、查看事件、停止/启动和删除等实例操
 
 ### 维护 fork { #maintaining-the-fork }
 
-新增功能放在独立文件中。ComputeMaster 需要改变上游方法的行为时，只把需要定制的方法复制到 `gpustack/fork/` 的子类中修改，普通请求继续调用上游实现。在接入点注释保留原导入，写明切换原因并附跟踪链接。上游自身的小缺陷可在原处最小修改，注明原因及问题单链接。
+新增功能放在独立文件中。ComputeMaster 需要改变上游方法的行为时，只把需要定制的方法复制到 `gpustack/fork/` 的子类中修改，普通请求继续调用上游实现。在接入点保留注释掉的原导入，并说明切换原因。上游自身的小缺陷可在原处做最小修改，用注释说明需要保证的行为。问题单和 PR 链接统一放在合并请求说明中。
 
 源码版在 `websocket_proxy/message_client.py` 和 `websocket_proxy/message_server.py` 引用 `gpustack/fork/connection_manager.py` 中的连接管理器，保留原生心跳、注册校验和 Worker 删除流程。替换或释放连接时，在核对连接归属后立即撤销对应的 SSH 会话。普通会话沿用原有分发和清理逻辑。私有路由在 `routes/routes.py` 注册。
 

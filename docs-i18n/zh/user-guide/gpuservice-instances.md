@@ -233,7 +233,7 @@ GPU 服务提供查看日志、查看事件、停止/启动和删除等实例操
 
 新增功能放在独立文件中。ComputeMaster 需要改变上游方法的行为时，只把需要定制的方法复制到 `gpustack/fork/` 的子类中修改，普通请求继续调用上游实现。在接入点注释保留原导入，写明切换原因并附跟踪链接。上游自身的小缺陷可在原处最小修改，注明原因及问题单链接。
 
-服务端和 Worker 分别在 `server/app.py` 和 `worker/worker.py` 切换导入，在 `routes/routes.py` 注册私有路由。离线扩展保留上游 `websocket_proxy/` 下的 `connection_manager.py`、`message_client.py` 和 `message_server.py`。如果导入位置缺失或重复，构建会在写入文件前停止。
+服务端和 Worker 分别在 `server/app.py` 和 `worker/worker.py` 切换导入，在 `routes/routes.py` 注册私有路由。`routes/workers.py` 仅在删除 Worker 成功后按 UUID 释放隧道。离线扩展保留上游 `websocket_proxy/` 下的 `connection_manager.py`、`message_client.py` 和 `message_server.py`。如果导入位置或删除回调的接入位置缺失或重复，构建会在写入文件前停止。
 
 升级时逐项对照新版的 `MessageClient.run`、`MessageServerHandler.handle_client_connection` 和 `handle_client`，重点核对 TLS、路由归属、重连代次及释放回调。检查两个入口后重跑隧道和离线安装测试。
 
@@ -308,11 +308,17 @@ docker run --network host --env-file edge.env \
 * 管理密钥仍放在 `/keys/management`。每个 `/keys/<集群 ID>/` 目录只读挂载匹配的 `policy.json` 和 `registration.sha256`。同一 Server 下各池的 Worker 名称和注册 IPv4 地址都必须唯一，实例名前缀不得重叠。各池的注册令牌和网关凭据均须独立，网关按目标集群使用对应凭据。
 * 按上文保护 HTTP/WS 传输。修改策略或轮换凭据前先等会话结束，重启入口后逐池探测 `/v2/gpu-instances/ssh-ready`。确认原有实例可用后再开放新交付。
 
-SSH 握手完成后，实例隧道不会因终端空闲或仅单向传输而读超时。握手阶段的 6 秒读取超时、身份复核和网关租期限制仍然生效。当 Worker 正常结束单个终端通道时，网关最多有 5 秒接收剩余输出。Worker 连接中断或被替换时，旧连接上的实例会话立即失效。待 Worker 重连后，请重新打开 SSH 或 WebShell。
+### 重连和超时 { #reconnection-and-timeouts }
+
+每个 Worker 池只使用一个入口进程。入口先核对凭据所属 Worker 的 UUID，再关闭旧连接。同一 UUID 重连时，入口等 Server 清空旧的 `proxy_address` 后才建立新的上游连接。Server 登记新地址后，入口才接受 Worker 连接。每次等待路由确认最多 4 秒，未确认时由 Worker 退避重试。若持续重试，请检查 Server 的连接回调和 Worker 查询接口。
+
+内嵌 Server 删除 Worker 成功后立即撤销本进程的隧道。独立入口和共享入口每 8 秒核对一次现有连接，包括没有 SSH 会话的空闲连接。Worker 被删除或身份核对失败时，入口关闭对应的上游连接，让原版 Server 释放该地址。更换连接后，请重新打开 SSH 或 WebShell。
+
+网关有 6 秒确认 Pod 身份，随后 Server 有 11 秒复查实例和 Worker 并转发 `start`。Worker 为这两个步骤合计预留 18 秒，在连接 SSH 前再次核对 Pod。握手后，终端空闲或单向传输不会触发隧道读超时，身份复核和网关租期限制仍然生效。正常结束时最多保留 5 秒发送剩余输出。断开通知的发送和等待确认各限 0.5 秒，单个会话阻塞时保留共享的 Worker 连接。
 
 ### 验证和回退 { #verify-and-roll-back }
 
-1. 执行 `uv run pytest -q tests/websocket_proxy/test_instance_*.py tests/pack/test_instance_ssh_overlay.py` 进行内存协议测试。
+1. 执行 `uv run pytest -q tests/websocket_proxy/test_instance_*.py tests/pack/test_instance_ssh_overlay.py tests/routers/test_workers.py` 进行内存协议测试。
 2. 从原管理 API 核对目标 Worker 为 Ready 且代理模式为 tunnel。网关用独立 Bearer 凭据访问 `/v2/gpu-instances/ssh-ready`。探测通过仅代表有一条 Worker 通道可用。
 3. 网关访问测试实例的 `/v2/gpu-instances/{id}/ssh-tunnel`，核对 Pod UID、地址、镜像、资源限制和 SSH 主机公钥，再发送二进制 `start`。GPUStack 复核目标，Worker 再查 Pod 后才连接。双方每 8 秒重新校验。分别验证 CPU 和整卡实例的 SSH 密码登录、WebShell、身份变更后拒绝连接、到期断连和回收。
 4. 回退时先暂停新交付，撤销授权并等待会话退出。恢复 Worker 原镜像和 Server 地址，再停独立入口，或恢复内嵌 Server 原镜像并撤下策略变量。确认没有依赖实例后，再移除专用凭据与准入规则。

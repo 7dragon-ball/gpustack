@@ -229,7 +229,7 @@ This fork adds an optional SSH transport for Kubernetes GPU Service instances on
 
 Keep new behavior in dedicated modules. When ComputeMaster needs different behavior from an upstream method, override that method in `gpustack/fork/` and delegate ordinary operations to the upstream class. Leave the original import commented at the integration point with the reason and a tracking link. For a small upstream defect, make a minimal inline fix with a comment and an issue link.
 
-The two product entry points are `server/app.py` and `worker/worker.py`. The private routes are registered in `routes/routes.py`. The overlay keeps the original `websocket_proxy/connection_manager.py`, `message_client.py` and `message_server.py` intact. A missing or ambiguous import stops the build before any files are changed.
+The two product entry points are `server/app.py` and `worker/worker.py`. The private routes are registered in `routes/routes.py`. The Worker deletion hook in `routes/workers.py` releases the UUID only after the delete succeeds. The overlay keeps the original `websocket_proxy/connection_manager.py`, `message_client.py` and `message_server.py` intact. A missing or ambiguous import or deletion hook stops the build before any files are changed.
 
 When upgrading, compare the fork overrides of `MessageClient.run`, `MessageServerHandler.handle_client_connection` and `handle_client` with the new release. Pay particular attention to TLS, claim checks, reconnect generations and release callbacks. Verify both entry points and rerun the tunnel and overlay tests.
 
@@ -304,11 +304,17 @@ For independent Kubernetes clusters on one GPUStack Server, use the separate ing
 * Keep the management key in `/keys/management`. Under each `/keys/<cluster>/`, mount the matching `policy.json` and `registration.sha256` read-only. Worker names and registered IPv4 addresses must each be unique across all pools on the same Server. Give every pool non-overlapping instance prefixes, a separate registration token and a separate gateway credential. The gateway uses the matching credential on each connection.
 * Protect HTTP/WS in transit as described above. Drain sessions before updating policies or rotating credentials, restart the ingress and probe `/v2/gpu-instances/ssh-ready` separately for each pool. Test the original instances before enabling new deliveries.
 
-After the SSH handshake, an idle or one-way terminal has no read deadline in the instance tunnel. The six-second handshake read deadlines, identity checks and gateway lease limits still apply. On normal channel EOF, the gateway has up to five seconds to receive buffered output. If the Worker connection drops or is replaced, its instance sessions end immediately. Open a new SSH or WebShell session after the Worker reconnects.
+### Reconnection and timeouts
+
+Use one ingress process per Worker pool. The ingress verifies the authenticated Worker's UUID before retiring a connection. For a reconnect with the same UUID, it waits for the Server to clear the old `proxy_address` before opening another upstream connection. The Server must then publish the new address before the ingress accepts the Worker. Each route check has a four-second deadline. If confirmation fails, the Worker retries with backoff. Check the Server's tunnel callbacks and the Worker API if retries persist.
+
+The embedded Server revokes the local tunnel after a Worker deletion succeeds. A standalone or shared ingress checks active links every eight seconds, including links with no SSH sessions. On deletion or failed verification, it closes that Worker's upstream socket so the original Server can release the address. Reconnect SSH and WebShell after a link change.
+
+The gateway has six seconds to reply to the Pod identity challenge. The Server then has eleven seconds to recheck the instance and Worker and forward `start`. The Worker allows eighteen seconds for both steps and checks the Pod again before dialing SSH. Once connected, idle and one-way terminals have no tunnel read timeout. Identity checks and gateway lease limits still apply. Normal EOF allows five seconds to drain output. Each disconnect send and acknowledgment wait is bounded to half a second. A stalled session does not require closing the shared Worker socket.
 
 ### Verify and roll back
 
-1. Run `uv run pytest -q tests/websocket_proxy/test_instance_*.py tests/pack/test_instance_ssh_overlay.py` for the in-memory checks.
+1. Run `uv run pytest -q tests/websocket_proxy/test_instance_*.py tests/pack/test_instance_ssh_overlay.py tests/routers/test_workers.py` for the in-memory checks.
 2. Check that the original API shows the expected Workers as Ready in tunnel mode. The gateway sends its own bearer credential to `/v2/gpu-instances/ssh-ready`. A positive probe confirms one Worker channel only.
 3. For a test instance, the gateway opens `/v2/gpu-instances/{id}/ssh-tunnel`, verifies the Pod UID, address, image, limits and SSH host key, then sends binary `start`. GPUStack rechecks the target and the Worker rechecks the Pod before dialing. Both revalidate every eight seconds. Test CPU and whole-device access, WebShell, SSH password login, rejection after identity changes, expiry and cleanup.
 4. To roll back, stop new deliveries, revoke access and drain sessions. Restore Worker images and the previous Server URL, then stop the separate ingress or restore the embedded Server image and unset the policy variable. Remove dedicated credentials and admission rules only after confirming no dependent instances remain.

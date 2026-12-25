@@ -1,4 +1,4 @@
-# This workflow packs the Docker images for the GPUStack runtime.
+# Disabled: Docker Hub image and Helm chart publishing are no longer used.
 
 name: Pack
 
@@ -56,6 +56,7 @@ env:
 
 jobs:
   metadata:
+    if: ${{ false }}
     runs-on: ubuntu-22.04
     outputs:
       tags: ${{ steps.metadata.outputs.tags }}

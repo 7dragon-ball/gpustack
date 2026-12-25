@@ -1,0 +1,219 @@
+name: Publish Docker image (Quay.io)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quay-publish-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: quay.io/levydotvip/gpustack
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    outputs:
+      json: ${{ steps.metadata.outputs.json }}
+      labels: ${{ steps.metadata.outputs.labels }}
+      filter_labels: ${{ steps.filter-labels.outputs.value }}
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate manual dispatch ref
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Run this workflow from the main branch."
+            exit 1
+          fi
+
+      - name: Resolve image version
+        id: version
+        run: |
+          VERSION="$(date -u +'%Y%m%d')-$(git rev-parse --short=7 HEAD)"
+          echo "value=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Get image metadata
+        id: metadata
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=${{ steps.version.outputs.value }}
+            type=raw,value=latest
+          flavor: |
+            latest=false
+
+      - name: Get image filter labels
+        id: filter-labels
+        env:
+          METADATA_JSON: ${{ steps.metadata.outputs.json }}
+        run: |
+          LABELS=(
+            "org.opencontainers.image.source=$(jq -r '.labels["org.opencontainers.image.source"]' <<< "$METADATA_JSON")"
+            "org.opencontainers.image.version=$(jq -r '.labels["org.opencontainers.image.version"]' <<< "$METADATA_JSON")"
+            "org.opencontainers.image.revision=$(jq -r '.labels["org.opencontainers.image.revision"]' <<< "$METADATA_JSON")"
+            "org.opencontainers.image.created=$(jq -r '.labels["org.opencontainers.image.created"]' <<< "$METADATA_JSON")"
+          )
+          printf -v VALUE '%s;' "${LABELS[@]}"
+          echo "value=$VALUE" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build and push (${{ matrix.arch }})
+    needs: metadata
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-22.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-22.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check disk space
+        id: disk-space
+        run: |
+          AVAIL_GB=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+          echo "Available root disk space: ${AVAIL_GB}G"
+          echo "need_cleanup=$([[ ${AVAIL_GB} -lt 50 ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Maximize Docker build space
+        if: ${{ steps.disk-space.outputs.need_cleanup == 'true' }}
+        uses: gpustack/.github/.github/actions/maximize-docker-build-space@main
+        with:
+          deep-clean: true
+          root-reserve-mb: 20480
+
+      - name: Set up Docker Buildx
+        id: setup-buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: |
+            network=host
+            env.BUILDKIT_STEP_LOG_MAX_SIZE=-1
+            env.BUILDKIT_STEP_LOG_MAX_SPEED=-1
+
+      - name: Cache BuildKit cache mounts
+        id: setup-buildx-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.cache
+          key: cache-mount-v2-${{ matrix.arch }}-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            cache-mount-v2-${{ matrix.arch }}-
+
+      - name: Restore BuildKit cache mounts
+        uses: reproducible-containers/buildkit-cache-dance@v3
+        with:
+          builder: ${{ steps.setup-buildx.outputs.name }}
+          cache-dir: ${{ github.workspace }}/.cache
+          dockerfile: ${{ github.workspace }}/pack/Dockerfile
+          skip-extraction: ${{ steps.setup-buildx-cache.outputs.cache-hit }}
+
+      - name: Log in to Quay.io
+        uses: docker/login-action@v3
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_TOKEN }}
+
+      - name: Build and push single-arch image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: pack/Dockerfile
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: ${{ env.IMAGE }}:${{ needs.metadata.outputs.version }}-${{ matrix.arch }}
+          allow: |
+            network.host
+            security.insecure
+          ulimit: |
+            nofile=65536:65536
+          shm-size: 16G
+          build-args: |
+            PYTHON_VERSION=${{ env.PYTHON_VERSION }}
+            GPUSTACK_RUNTIME_DOCKER_MIRRORED_NAME_FILTER_LABELS=${{ needs.metadata.outputs.filter_labels }}
+            GIT_COMMIT=${{ github.sha }}
+          labels: ${{ needs.metadata.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Write build summary
+        env:
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAG: ${{ env.IMAGE }}:${{ needs.metadata.outputs.version }}-${{ matrix.arch }}
+        run: |
+          {
+            echo "### $ARCH"
+            echo '```'
+            echo "$TAG"
+            echo "$DIGEST"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  create_manifests:
+    name: Create multi-arch manifests
+    needs:
+      - metadata
+      - build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Quay.io
+        uses: docker/login-action@v3
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_TOKEN }}
+
+      - name: Create and push manifests
+        env:
+          METADATA_JSON: ${{ needs.metadata.outputs.json }}
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          mapfile -t TAGS < <(jq -r '.tags[]' <<< "$METADATA_JSON")
+          TAG_ARGS=()
+          for tag in "${TAGS[@]}"; do
+            TAG_ARGS+=(--tag "$tag")
+          done
+          docker buildx imagetools create \
+            "${TAG_ARGS[@]}" \
+            "${IMAGE}:${VERSION}-amd64" \
+            "${IMAGE}:${VERSION}-arm64"
+
+      - name: Write manifest summary
+        env:
+          METADATA_JSON: ${{ needs.metadata.outputs.json }}
+        run: |
+          while IFS= read -r tag; do
+            echo "### $tag" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            docker buildx imagetools inspect "$tag" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          done < <(jq -r '.tags[]' <<< "$METADATA_JSON")

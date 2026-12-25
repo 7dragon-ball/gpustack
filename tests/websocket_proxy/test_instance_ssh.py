@@ -561,3 +561,35 @@ async def test_worker_eof_bounds_drain_for_blocked_gateway(monkeypatch):
     assert await stream.read() == b""
     await stream.close()
     stream.websocket.send_bytes.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direction", ["gateway", "pod"])
+async def test_idle_instance_reads_survive_a_quiet_hour(monkeypatch, direction):
+    stream = InstanceStream(uuid4(), NS(send_bytes=AsyncMock()))
+    stream.set_connected()
+    received = []
+    if direction == "gateway":
+        gateway = NS(send_bytes=AsyncMock(side_effect=received.append))
+        pump = server._forward_to_gateway(gateway, stream)
+    else:
+        writer = NS(write=received.append, drain=AsyncMock())
+        pump = worker._to_pod(stream, writer)
+    task = asyncio.create_task(pump)
+    try:
+        await asyncio.sleep(0)
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "time", lambda: clock() + 3600)
+            await asyncio.sleep(0.01)
+            await stream.handle_data(b"resume")
+            await stream.handle_data(b"")
+            await asyncio.wait_for(task, timeout=1)
+        assert received == [b"resume"]
+        with pytest.raises(asyncio.TimeoutError):
+            await stream.read(timeout=0.01)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await stream.close()

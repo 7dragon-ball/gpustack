@@ -18,11 +18,14 @@ from uuid import UUID
 
 import aiohttp
 from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi.routing import APIRoute
 from starlette.responses import Response, StreamingResponse
+from starlette.routing import Match
 from yarl import URL
 
 from gpustack.logging import setup_logging
 from gpustack.routes.instance_ssh import TunnelPolicy, router, target_for
+from gpustack.routes.routes import SYSTEM_ROUTES, api_router
 from gpustack.schemas.gpu_instances import GPUInstance, GPUInstancePublic
 from gpustack.websocket_proxy.connection_manager import ConnectionManager
 from gpustack.websocket_proxy.instance_stream import run_until_closed
@@ -30,12 +33,17 @@ from gpustack.websocket_proxy.message import PROTOCOL_VERSION, BinaryType, parse
 
 logger = logging.getLogger(__name__)
 ORIGIN = "http://127.0.0.1:80"
-GET = re.compile(
-    r"/v2/(?:(?:workers|models|model-instances|model-files|cache-providers|"
-    r"cache-services|cache-service-instances|benchmarks|inference-backends)(?:/[0-9]+)?"
-    r"|inference-backends/all|runner-override-entries|metrics/config(?:/default)?)"
-)
-POST = {"/v2/workers", "/v2/worker-status", "/v2/worker-heartbeat"}
+WORKER_METHODS = sorted({method for method, _ in SYSTEM_ROUTES})
+WORKER_HEADERS = {
+    ("DELETE", "/v2/model-instances/{instance_id}/port-reservations"): (
+        "X-Claim-Token",
+    ),
+    ("PUT", "/v2/models/{id}"): (
+        "X-GPUStack-Expected-Configuration-Fingerprint",
+        "X-GPUStack-Expected-Updated-At",
+    ),
+    ("POST", "/v2/traces/otlp"): ("Content-Type", "Content-Encoding"),
+}
 MAX_BODY = 8 * 1024 * 1024
 EXCHANGE = (BinaryType.CONNECT_RESPONSE, BinaryType.DATA, BinaryType.DISCONNECT)
 
@@ -193,14 +201,32 @@ def _registration(state, auth, body):
         raise PermissionError()
 
 
+def _worker_route(method: str, path: str) -> str:
+    """Use the installed Server's first matching endpoint and Worker permission."""
+    scope = {"type": "http", "method": method, "path": path}
+    for route in api_router.routes:
+        if not isinstance(route, APIRoute):
+            continue
+        match, child = route.matches(scope)
+        if match != Match.FULL:
+            continue
+        if (method, route.endpoint) not in SYSTEM_ROUTES:
+            break
+        # FastAPI checks integer IDs after dispatch. Keep path segments safe
+        # for the outgoing URL before forwarding to the upstream handler.
+        for key, value in child["path_params"].items():
+            pattern = r"[a-zA-Z0-9_.+~-]+" if key == "backend_name" else r"[0-9]+"
+            if value in (".", "..") or not re.fullmatch(pattern, value):
+                raise PermissionError()
+        return route.path
+    raise PermissionError()
+
+
 async def _headers(state, request, body):
     path = request.scope["path"]
     if path == "/version" and request.method == "GET":
         return {}
-    if request.method == "GET" and not GET.fullmatch(path):
-        raise PermissionError()
-    if request.method == "POST" and path not in POST:
-        raise PermissionError()
+    template = _worker_route(request.method, path)
     auth = _bearer(request)
     if path == "/v2/workers" and request.method == "POST":
         _registration(state, auth, body)
@@ -210,14 +236,21 @@ async def _headers(state, request, body):
             state, worker["name"], json.loads(body)
         ):
             raise PermissionError()
-    return {
+    headers = {
         "Authorization": auth,
         "Accept": request.headers.get("accept", "*/*"),
         "Content-Type": "application/json",
     }
+    for name in WORKER_HEADERS.get((request.method, template), ()):
+        values = request.headers.getlist(name)
+        if len(values) > 1:
+            raise PermissionError()
+        if values:
+            headers[name] = values[0]
+    return headers
 
 
-@app.api_route("/{rest:path}", methods=["GET", "POST"])
+@app.api_route("/{rest:path}", methods=WORKER_METHODS)
 async def forward(request: Request) -> Response:
     """Forward allowlisted Worker calls to the local GPUStack API."""
     state = request.app.state

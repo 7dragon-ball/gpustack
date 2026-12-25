@@ -238,6 +238,10 @@ Use the image on the instance Workers and choose one server layout.
 - **Separate ingress** keeps the original GPUStack Server running. Run one ingress process on its host with access to `127.0.0.1:80`. Point only the instance Workers at that ingress. It forwards allowlisted Worker calls and the original protocol to GPUStack. Keep ComputeMaster's management API address on the original Server.
 - **Embedded** uses the image on the GPUStack Server too. Mount the policy file and set `GPUSTACK_INSTANCE_SSH_POLICY_FILE` on the Server. Restrict the two WebSocket routes below to the gateway. A Worker and its gateway connection must reach the same process. There is no cross-server fallback.
 
+Use the same GPUStack release for the ingress and its upstream Server. Both ingress modes forward the installed release's Worker HTTP methods and endpoints (`SYSTEM_ROUTES`) using the Worker's credentials. The Server checks resource permissions. The ingress checks the registration token for registration and verifies pool membership for subsequent calls. Only `GET /version` is available without a credential from an allowed Worker source. Management and cluster-only routes stay on the original Server.
+
+The ingress preserves port reservation tokens, model update preconditions and OTLP payload headers only on the corresponding routes. PD/Motor configuration reads and OTLP trace ingestion require a release that includes those endpoints. Installing the SSH extension on v2.3.1 does not add them.
+
 ### Policy and Worker setup
 
 Generate a separate tunnel credential with 32 random bytes encoded as 64 lowercase hex characters. Store it only in the gateway's `keys/instance-tunnel` with mode `0600`. In the following policy template, replace the placeholder with the lowercase SHA-256 hex digest of the encoded credential without a newline. Use the actual cluster ID and owning principal ID. Mount the file read-only at `/keys/policy.json`.
@@ -292,11 +296,11 @@ For independent Kubernetes clusters on one GPUStack Server, use the separate ing
 * Keep the management key in `/keys/management`. Under each `/keys/<cluster>/`, mount the matching `policy.json` and `registration.sha256` read-only. Worker names and registered IPv4 addresses must each be unique across all pools on the same Server. Give every pool non-overlapping instance prefixes, a separate registration token and a separate gateway credential. The gateway uses the matching credential on each connection.
 * Protect HTTP/WS in transit as described above. Drain sessions before updating policies or rotating credentials, restart the ingress and probe `/v2/gpu-instances/ssh-ready` separately for each pool. Test the original instances before enabling new deliveries.
 
-On normal channel EOF, the gateway has up to five seconds to receive buffered output. If the Worker connection drops or is replaced, its instance sessions end immediately. Open a new SSH or WebShell session after the Worker reconnects.
+After the SSH handshake, an idle or one-way terminal has no read deadline in the instance tunnel. The six-second handshake read deadlines, identity checks and gateway lease limits still apply. On normal channel EOF, the gateway has up to five seconds to receive buffered output. If the Worker connection drops or is replaced, its instance sessions end immediately. Open a new SSH or WebShell session after the Worker reconnects.
 
 ### Verify and roll back
 
-1. Run `uv run pytest -q tests/websocket_proxy/test_instance_ssh.py tests/websocket_proxy/test_instance_edge.py tests/websocket_proxy/test_instance_pools.py` for the in-memory checks.
+1. Run `uv run pytest -q tests/websocket_proxy/test_instance_ssh.py tests/websocket_proxy/test_instance_edge.py tests/websocket_proxy/test_instance_http.py tests/websocket_proxy/test_instance_pools.py` for the in-memory checks.
 2. Check that the original API shows the expected Workers as Ready in tunnel mode. The gateway sends its own bearer credential to `/v2/gpu-instances/ssh-ready`. A positive probe confirms one Worker channel only.
 3. For a test instance, the gateway opens `/v2/gpu-instances/{id}/ssh-tunnel`, verifies the Pod UID, address, image, limits and SSH host key, then sends binary `start`. GPUStack rechecks the target and the Worker rechecks the Pod before dialing. Both revalidate every eight seconds. Test CPU and whole-device access, WebShell, SSH password login, rejection after identity changes, expiry and cleanup.
 4. To roll back, stop new deliveries, revoke access and drain sessions. Restore Worker images and the previous Server URL, then stop the separate ingress or restore the embedded Server image and unset the policy variable. Remove dedicated credentials and admission rules only after confirming no dependent instances remain.

@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-from typing import AsyncIterator, Awaitable
+from typing import AsyncIterator, Awaitable, Optional
 from uuid import uuid4
 
 from .connection import TunnelConnection
@@ -40,10 +40,14 @@ class InstanceStream(TunnelConnection):
             raise ConnectionError()
         await super().write(data)
 
-    async def read(self, _n: int = -1, timeout: float = 3000.0) -> bytes:
+    async def read(self, _n: int = -1, timeout: Optional[float] = None) -> bytes:
+        """Keep quiet terminals open. Handshake reads supply their own deadline."""
         if self.closed or (self.disconnected.is_set() and self._response_queue.empty()):
             return b""
-        data = await super().read(_n, timeout)
+        if timeout is None:
+            data = await self._response_queue.get()
+        else:
+            data = await super().read(_n, timeout)
         # A replacement link can invalidate a reader already waiting on get().
         return b"" if self.closed else data
 

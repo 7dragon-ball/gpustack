@@ -39,7 +39,7 @@ class Settings(BaseModel):
 def _child(pool: Pool, gateway: str) -> FastAPI:
     child = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     child.include_router(edge.router, prefix="/v2/gpu-instances")
-    child.add_api_route("/{rest:path}", edge.forward, methods=["GET", "POST"])
+    child.add_api_route("/{rest:path}", edge.forward, methods=edge.WORKER_METHODS)
     child.add_api_websocket_route("/connect", edge.connect)
     state = child.state
     path = pool.directory() / "policy.json"

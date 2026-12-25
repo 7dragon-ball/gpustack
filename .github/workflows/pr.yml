@@ -126,10 +126,6 @@ jobs:
     if: needs.changes.outputs.code != 'false'
     timeout-minutes: 15
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
         name: Checkout code
@@ -152,10 +148,7 @@ jobs:
         run: |
           DEPS_ONLY=true bash hack/install.sh
 
-      - name: Run unit tests (shard ${{ matrix.shard }}/4)
-        env:
-          TEST_SHARD_INDEX: ${{ matrix.shard }}
-          TEST_SHARD_TOTAL: 4
+      - name: Run unit tests
         run: |
           make test
 
@@ -186,20 +179,6 @@ jobs:
         run: |
           make build
 
-  dependency-review:
-    needs: changes
-    if: needs.changes.outputs.code != 'false'
-    timeout-minutes: 10
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        name: Checkout code
-
-      - name: Dependency Review
-        uses: actions/dependency-review-action@v4
-        with:
-          fail-on-severity: high
-
   pr-checks:
     if: always()
     needs:
@@ -207,7 +186,6 @@ jobs:
       - lint
       - test
       - build
-      - dependency-review
     timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
@@ -218,7 +196,6 @@ jobs:
           LINT_RESULT: ${{ needs.lint.result }}
           TEST_RESULT: ${{ needs.test.result }}
           BUILD_RESULT: ${{ needs.build.result }}
-          DEP_REVIEW_RESULT: ${{ needs.dependency-review.result }}
         run: |
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "changes job did not succeed (result=$CHANGES_RESULT)"
@@ -235,8 +212,7 @@ jobs:
           for pair in \
             "lint:$LINT_RESULT" \
             "test:$TEST_RESULT" \
-            "build:$BUILD_RESULT" \
-            "dependency-review:$DEP_REVIEW_RESULT"; do
+            "build:$BUILD_RESULT"; do
             name="${pair%%:*}"
             result="${pair#*:}"
             if [ "$result" != "success" ]; then

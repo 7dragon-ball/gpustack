@@ -316,6 +316,8 @@ docker run --network host --env-file edge.env \
 
 内嵌 Server 删除 Worker 成功后立即撤销本进程的隧道。独立入口和共享入口每 8 秒核对一次现有连接，包括没有 SSH 会话的空闲连接。Worker 被删除或身份核对失败时，入口关闭对应的上游连接，让原版 Server 释放该地址。更换连接后，请重新打开 SSH 或 WebShell。
 
+两个私有 WebSocket 入口的首次查询限时 5 秒，超时会在升级为 WebSocket 前拒绝连接。SSH 或 WebShell 会话建立后，Server 每次间隔 8 秒发起身份复核，每轮限时 11 秒。复核超时只关闭对应会话，同一条 Worker 连接上的其他会话仍可使用。
+
 网关有 6 秒确认 Pod 身份，随后 Server 有 11 秒复查实例和 Worker 并转发 `start`。Worker 为这两个步骤合计预留 18 秒，在连接 SSH 前再次核对 Pod。握手后，终端空闲或单向传输不会触发隧道读超时，身份复核和网关租期限制仍然生效。正常结束时最多保留 5 秒发送剩余输出。断开通知的发送和等待确认各限 0.5 秒，单个会话阻塞时保留共享的 Worker 连接。
 
 ### 验证和回退 { #verify-and-roll-back }

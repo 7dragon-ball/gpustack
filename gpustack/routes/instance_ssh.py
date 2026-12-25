@@ -23,6 +23,7 @@ from gpustack.fork.connection_manager import ConnectionManager
 from gpustack.websocket_proxy.instance_stream import (
     CLOSE_TIMEOUT,
     HANDSHAKE_TIMEOUT,
+    LOOKUP_TIMEOUT,
     MAX_CHUNK,
     RECHECK_TIMEOUT,
     instance_stream,
@@ -31,6 +32,7 @@ from gpustack.websocket_proxy.instance_stream import (
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+REVALIDATE_INTERVAL = 8.0
 
 
 class TunnelPolicy(BaseModel):
@@ -177,15 +179,18 @@ async def _check_current(ws, manager, target, policy, instance_id):
 
 async def _revalidate(ws, manager, target, policy, instance_id):
     while True:
-        await asyncio.sleep(8)
-        await _check_current(ws, manager, target, policy, instance_id)
+        await asyncio.sleep(REVALIDATE_INTERVAL)
+        # A stalled lookup must end this session just like a failed identity check.
+        async with asyncio.timeout(RECHECK_TIMEOUT):
+            await _check_current(ws, manager, target, policy, instance_id)
 
 
 async def _serve(ws: WebSocket, instance_id: Optional[int]) -> None:
     close_code = 1000
     try:
         policy = authorize(ws)
-        manager, target = await resolve(ws, policy, instance_id)
+        async with asyncio.timeout(LOOKUP_TIMEOUT):
+            manager, target = await resolve(ws, policy, instance_id)
         await ws.accept()
         async with instance_stream(manager) as stream:
             if instance_id is None:

@@ -243,6 +243,7 @@ def endpoint(monkeypatch, pod, tmp_path):
     return NS(
         app=app,
         headers={"authorization": "Bearer " + token},
+        db=db,
         row=row,
         pod=pod,
         manager=manager,
@@ -372,6 +373,80 @@ async def test_ready_channel_loses_worker_identity(endpoint, monkeypatch):
     monkeypatch.setattr(server.asyncio, "sleep", AsyncMock())
     with pytest.raises(PermissionError):
         await server._revalidate(ws, manager, target, policy, 21)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("instance_id", [None, 21], ids=["ready", "tunnel"])
+async def test_stalled_initial_lookup_rejects_before_accept(
+    endpoint, monkeypatch, instance_id
+):
+    blocked = asyncio.get_running_loop().create_future()
+
+    async def stalled_query(_query):
+        await blocked
+
+    monkeypatch.setattr(server, "LOOKUP_TIMEOUT", 0.02)
+    endpoint.db.exec.side_effect = stalled_query
+    ws = NS(
+        app=endpoint.app,
+        headers=Headers(endpoint.headers),
+        query_params={},
+        accept=AsyncMock(),
+        close=AsyncMock(),
+    )
+    async with asyncio.timeout(1):
+        await server._serve(ws, instance_id)
+
+    assert blocked.cancelled()
+    endpoint.db.__aexit__.assert_awaited_once()
+    ws.accept.assert_not_awaited()
+    ws.close.assert_awaited_once_with(code=1008)
+    endpoint.dial.assert_not_awaited()
+    assert not endpoint.manager.connections()
+
+
+@pytest.mark.asyncio
+async def test_stalled_periodic_check_revokes_only_its_session(endpoint, monkeypatch):
+    blocked = asyncio.get_running_loop().create_future()
+    closed = asyncio.Event()
+    endpoint.echo.wait_closed = AsyncMock(side_effect=closed.set)
+    incoming = asyncio.Queue()
+    incoming.put_nowait(b"start")
+    incoming.put_nowait(b"SSH-2.0-test\r\n")
+
+    async def stalled_query(_query):
+        await blocked
+
+    async def after_echo(data):
+        # The handshake and first round trip succeed before the database stalls.
+        endpoint.db.exec.side_effect = stalled_query
+
+    monkeypatch.setattr(server, "REVALIDATE_INTERVAL", 0.01)
+    monkeypatch.setattr(server, "RECHECK_TIMEOUT", 0.05)
+    ws = NS(
+        app=endpoint.app,
+        headers=Headers(endpoint.headers),
+        query_params={},
+        accept=AsyncMock(),
+        send_json=AsyncMock(),
+        receive_bytes=incoming.get,
+        send_bytes=AsyncMock(side_effect=after_echo),
+        close=AsyncMock(),
+    )
+    async with asyncio.timeout(2), instance_stream(endpoint.manager) as other:
+        await server._serve(ws, 21)
+        ws.send_bytes.assert_awaited_once_with(b"SSH-2.0-test\r\n")
+        assert blocked.cancelled()
+        ws.close.assert_awaited_once_with(code=1008)
+        # The Worker acknowledges disconnect before its Pod writer finishes.
+        await closed.wait()
+        assert endpoint.echo.closed
+        assert list(endpoint.manager.connections()) == [other.session_id]
+        await other.write(json.dumps(TARGET).encode())
+        assert json.loads(await other.read(timeout=1))["ready"]
+
+    assert not endpoint.manager.connections()
+    assert not endpoint.client.connections()
 
 
 def test_revoked_key_during_handshake_never_dialed(endpoint):

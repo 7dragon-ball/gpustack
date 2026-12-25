@@ -312,6 +312,8 @@ Use one ingress process per Worker pool. The ingress verifies the authenticated 
 
 The embedded Server revokes the local tunnel after a Worker deletion succeeds. A standalone or shared ingress checks active links every eight seconds, including links with no SSH sessions. On deletion or failed verification, it closes that Worker's upstream socket so the original Server can release the address. Reconnect SSH and WebShell after a link change.
 
+The Server allows five seconds for the initial lookup on both private WebSocket routes. A timeout rejects the connection before the WebSocket upgrade. During an SSH or WebShell session, the Server waits eight seconds between identity checks and allows eleven seconds for each check. If a check times out, the Server closes only that session. Other sessions can continue using the same Worker connection.
+
 The gateway has six seconds to reply to the Pod identity challenge. The Server then has eleven seconds to recheck the instance and Worker and forward `start`. The Worker allows eighteen seconds for both steps and checks the Pod again before dialing SSH. Once connected, idle and one-way terminals have no tunnel read timeout. Identity checks and gateway lease limits still apply. Normal EOF allows five seconds to drain output. Each disconnect send and acknowledgment wait is bounded to half a second. A stalled session does not require closing the shared Worker socket.
 
 ### Verify and roll back

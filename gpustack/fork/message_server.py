@@ -5,9 +5,10 @@ import logging
 import uuid
 from typing import List, Optional
 
-from fastapi import WebSocket
+from fastapi import Request, WebSocket
 
 from gpustack.fork.connection_manager import ConnectionManager
+from gpustack.websocket_proxy.instance_stream import CLOSE_TIMEOUT
 from gpustack.websocket_proxy.message import (
     HeartbeatMessage,
     RegisteredClientInfo,
@@ -22,6 +23,21 @@ from gpustack.websocket_proxy.message_server import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+async def release_worker_tunnel(request: Optional[Request], worker_uuid: str) -> None:
+    """Revoke only the deleted Worker's link after its database change succeeds."""
+    if request is None or not worker_uuid:
+        return
+    handler = getattr(request.app.state, "message_server_handler", None)
+    if handler is None:
+        return
+    try:
+        await handler.release_client(uuid.UUID(worker_uuid))
+    except Exception as exc:
+        # The row has already been deleted. Do not turn a cleanup failure
+        # into a retry of the completed operation.
+        logger.warning("Worker tunnel release failed (%s)", type(exc).__name__)
 
 
 class MessageServerHandler(UpstreamMessageServerHandler):
@@ -52,7 +68,8 @@ class MessageServerHandler(UpstreamMessageServerHandler):
 
         if connection_manager is not None and connection_manager.websocket is not None:
             try:
-                await connection_manager.websocket.close()
+                async with asyncio.timeout(CLOSE_TIMEOUT):
+                    await connection_manager.websocket.close()
             except Exception as e:
                 logger.debug(f"[Server] Error closing released client {client_id}: {e}")
 

@@ -1002,7 +1002,9 @@ async def update_worker(
 
 
 @router.delete("/{id}")
-async def delete_worker(ctx: TenantContextDep, session: SessionDep, id: int):
+async def delete_worker(
+    ctx: TenantContextDep, session: SessionDep, id: int, request: Request = None
+):
     # ``Worker.system_principal`` is a ``cascade="delete"`` relationship
     # declared ``lazy="noload"``; ``_handle_cascade_delete`` reads it off the
     # instance, so it must be eager loaded or the worker's bootstrap SYSTEM
@@ -1015,6 +1017,11 @@ async def delete_worker(ctx: TenantContextDep, session: SessionDep, id: int):
         worker = None
     assert_resource_visible(ctx, worker, not_found_message="worker not found")
     assert_org_owned_writable(ctx, worker, resource_label="worker")
+    # ComputeMaster releases the tunnel only after deletion succeeds.
+    # https://github.com/7dragon-ball/gpustack/pull/1
+    from gpustack.fork.message_server import release_worker_tunnel
+
+    worker_uuid = getattr(worker, "worker_uuid", None)
     try:
         soft = worker.external_id is not None
         await WorkerService(session).delete(worker, soft=soft)
@@ -1022,6 +1029,7 @@ async def delete_worker(ctx: TenantContextDep, session: SessionDep, id: int):
         raise
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to delete worker: {e}")
+    await release_worker_tunnel(request, worker_uuid)
 
 
 async def create_worker_status(user: CurrentUserDep, input: WorkerStatusStored):

@@ -34,6 +34,28 @@ for file, module, name in (
     lines[index] = f"# {original}\n{replacement}\n"
     edits[path] = "".join(lines)
 
+# Preserve the release's tenant checks and deletion transaction. Install
+# only the request injection, UUID capture and post-success release hook.
+workers = package / "routes/workers.py"
+code = workers.read_text()
+signature = "async def delete_worker(ctx: TenantContextDep, session: SessionDep, id: int):"
+before = "    try:\n        soft = worker.external_id is not None"
+after = '        raise InternalServerErrorException(message=f"Failed to delete worker: {e}")'
+if any(code.count(anchor) != 1 for anchor in (signature, before, after)) or (
+    not code.index(signature) < code.index(before) < code.index(after)
+    or "release_worker_tunnel" in code
+):
+    raise RuntimeError("Unexpected GPUStack delete_worker implementation")
+edits[workers] = (
+    code.replace(signature, signature[:-2] + ", request: Request = None):")
+    .replace(
+        before,
+        "    from gpustack.fork.message_server import release_worker_tunnel\n"
+        '    worker_uuid = getattr(worker, "worker_uuid", None)\n' + before,
+    )
+    .replace(after, after + "\n    await release_worker_tunnel(request, worker_uuid)")
+)
+
 # Keep the base release's routes and their permission checks. The development
 # route table imports modules that are not shipped in the v2.3.1 image.
 routes = package / "routes/routes.py"

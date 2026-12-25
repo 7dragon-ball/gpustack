@@ -27,6 +27,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, List, Optional, Sequence
 
+from gpustack.policies.blocked_gpus import BlockedGPUs
 from gpustack.policies.base import MemberResourceClaim
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,7 @@ class _PlacedStandIn:
     computed_resource_claim: Any
     distributed_servers: Any = None
     model: Any = field(default=None, repr=False)
+    backend_family: Optional[str] = None
 
 
 @dataclass
@@ -84,6 +86,9 @@ class OfferSlot:
     # in its way. Same source, so the two paths cannot describe one cluster
     # differently.
     notes: List[str] = field(default_factory=list)
+    # GPUs that existing allocations rule out. Kept apart from `notes` because
+    # it differs on every worker, and the caller reports it once for them all.
+    blocked_gpus: Optional[BlockedGPUs] = None
     # What the selector priced ONE member of this role at, whether or not any
     # fit. A group that does not fit has no placement to read a claim off, so
     # without this the refusal can say how many members are missing but never
@@ -163,11 +168,18 @@ async def count_offer_slots(
             # rather than reconstructed, because the sentences it produces are
             # the same ones the single-instance refusal shows.
             result.notes = list(_notes_of(selector))
+            result.blocked_gpus = _blocked_gpus_of(selector)
             return result
 
         result.slots += 1
         result.placements.append(candidate)
-        hypothetical.append(_stand_in_for(candidate, getattr(selector, "_model", None)))
+        hypothetical.append(
+            _stand_in_for(
+                candidate,
+                getattr(selector, "_model", None),
+                backend_family=getattr(selector, "_backend_family", None),
+            )
+        )
 
     return result
 
@@ -179,7 +191,9 @@ def _notes_of(selector) -> List[str]:
     tests hand in stubs: a counting pass must not fail over a diagnostic, and
     a missing explanation is a worse message rather than a broken schedule.
     """
-    getter = getattr(selector, "get_messages", None)
+    getter = getattr(selector, "get_notes", None) or getattr(
+        selector, "get_messages", None
+    )
     if getter is None:
         return []
     try:
@@ -187,6 +201,12 @@ def _notes_of(selector) -> List[str]:
     except Exception as e:  # pragma: no cover - diagnostics only
         logger.debug("Selector could not explain itself: %s", e)
         return []
+
+
+def _blocked_gpus_of(selector) -> Optional[BlockedGPUs]:
+    """The GPUs the selector found blocked, if it tracks them."""
+    getter = getattr(selector, "get_blocked_gpus", None)
+    return getter() if getter is not None else None
 
 
 def _claim_of(selector) -> Optional[MemberResourceClaim]:
@@ -222,7 +242,9 @@ def _usable(candidates) -> Optional[Any]:
     return None
 
 
-def _stand_in_for(candidate, model=None) -> _PlacedStandIn:
+def _stand_in_for(
+    candidate, model=None, *, backend_family: Optional[str] = None
+) -> _PlacedStandIn:
     """The candidate as the allocation accounting reads it.
 
     Keyed off the candidate's own worker rather than the one the caller asked
@@ -235,12 +257,15 @@ def _stand_in_for(candidate, model=None) -> _PlacedStandIn:
         gpu_indexes=candidate.gpu_indexes,
         gpu_type=candidate.gpu_type,
         computed_resource_claim=candidate.computed_resource_claim,
-        distributed_servers=_subordinates_of(candidate, model),
+        distributed_servers=_subordinates_of(
+            candidate, model, backend_family=backend_family
+        ),
         model=model,
+        backend_family=backend_family,
     )
 
 
-def _subordinates_of(candidate, model=None):
+def _subordinates_of(candidate, model=None, *, backend_family: Optional[str] = None):
     """Carry a multi-worker placement's other halves, or nothing.
 
     A distributed candidate consumes VRAM on workers besides this one, and
@@ -251,12 +276,14 @@ def _subordinates_of(candidate, model=None):
     subordinates = getattr(candidate, "subordinate_workers", None)
     if not subordinates:
         return None
-    from gpustack.schemas.models import BackendEnum, get_backend
-    from gpustack.utils.vllm_topology import vllm_lb_mode
+    from gpustack.schemas.models import BackendEnum, get_backend, require_backend_family
+    from gpustack.utils.vllm_topology import manual_dp_enabled, vllm_lb_mode
 
     managed = (
         model is not None
-        and get_backend(model) == BackendEnum.VLLM
+        and (require_backend_family(get_backend(model), backend_family))
+        == BackendEnum.VLLM
+        and not manual_dp_enabled(getattr(model, "env", None))
         and vllm_lb_mode(model.backend_parameters)
         in ("external", "multi_port_external", "hybrid")
     )

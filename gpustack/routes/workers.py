@@ -5,16 +5,17 @@ import uuid
 import logging
 import asyncio
 from typing import Annotated, Optional, List, Dict, Any, Set, Tuple
-from sqlalchemy import or_
-from sqlmodel import select
+from sqlalchemy import and_, or_
+from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import defer, selectinload
 from urllib.parse import urlencode
 from fastapi import APIRouter, Depends, Query, Response, Request
 from fastapi.responses import StreamingResponse, RedirectResponse
 from pydantic import StringConstraints
 
+from gpustack import envs
 from gpustack.api.streaming import tenant_streaming
 from gpustack.mixins.immutable import allow_immutable_field_update
 from gpustack.api.exceptions import (
@@ -49,6 +50,7 @@ from gpustack.utils.model_instance_workers import (
     get_model_instance_worker_match,
 )
 from gpustack.schemas.workers import (
+    Maintenance,
     WorkerCreate,
     WorkerListParams,
     WorkerPublic,
@@ -73,10 +75,13 @@ from gpustack.schemas.clusters import (
     Credential,
     ClusterStateEnum,
 )
+from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.config import (
+    ModelInstanceProxyModeEnum,
     SensitivePredefinedConfig,
+    PredefinedConfig,
     PredefinedConfigNoDefaults,
 )
 from gpustack.security import (
@@ -86,10 +91,13 @@ from gpustack.security import (
     new_secret_key_digest,
     API_KEY_PREFIX,
 )
-from gpustack.server.services import WorkerService
+from gpustack.server.cluster_load import populate_cluster_summary_counts
+from gpustack.server.services import ClusterService, WorkerService
+from gpustack.server.worker_tunnel import publish_worker_tunnel_release
 from gpustack.cloud_providers.common import key_bytes_to_openssh_pem
 from gpustack.utils.grafana import resolve_grafana_base_url
 from gpustack.utils.labels import LabelFilter
+from gpustack.utils.network import is_heartbeat_offline
 
 router = APIRouter()
 system_name_prefix = "system/worker"
@@ -223,14 +231,14 @@ def _worker_label_watch(label_filter_groups, fields, fuzzy_fields):
 
     async def transform(event):
         worker_id = event.id
-        if event.type == EventType.DELETED:
-            matched_ids.discard(worker_id)
-            return
         if not matches(event.data):
             matched_ids.discard(worker_id)
             event.type = EventType.DELETED
             event.data = {"id": worker_id}
             event.changed_fields = {}
+            return
+        if event.type == EventType.DELETED:
+            matched_ids.discard(worker_id)
             return
         if worker_id not in matched_ids:
             event.type = EventType.CREATED
@@ -249,7 +257,7 @@ async def get_workers(
     search: str = None,
     uuid: str = None,
     me: Optional[bool] = None,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
     label: Annotated[
         Optional[
             List[Annotated[str, StringConstraints(pattern=r"^$|^[^=]+=[\s\S]*$")]]
@@ -346,7 +354,7 @@ async def get_workers(
 async def get_worker_label_options(
     ctx: TenantContextDep,
     session: SessionDep,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
 ) -> List[WorkerLabelOption]:
     """Return existing label keys and values for the worker filter dropdown.
 
@@ -409,17 +417,87 @@ async def update_worker_labels(
     return Response(status_code=204)
 
 
+def _cached_worker_public(
+    worker: Worker,
+    me: bool,
+    allocated: Tuple[int, Dict[int, int]],
+    cluster_kv_transfer_ifname: Optional[str] = None,
+) -> WorkerPublic:
+    """Reuse projected ``WorkerPublic`` on a detached cached ``Worker`` when
+    the caller scope, allocated view, and cluster KV-transfer default match."""
+    ram, vram = allocated
+    cache_key = (
+        me,
+        ram,
+        tuple(sorted(vram.items())) if vram else (),
+        cluster_kv_transfer_ifname,
+    )
+    pub_cache = getattr(worker, "_public_view_cache", None)
+    if pub_cache is not None and cache_key in pub_cache:
+        return pub_cache[cache_key]
+    public = to_worker_public(worker, me, allocated)
+    if cluster_kv_transfer_ifname is not None:
+        public.cluster_kv_transfer_ifname = cluster_kv_transfer_ifname
+    if pub_cache is None:
+        pub_cache = {}
+        worker._public_view_cache = pub_cache
+    elif len(pub_cache) >= 8:
+        pub_cache.clear()
+    pub_cache[cache_key] = public
+    return public
+
+
+def _cached_worker_public_json(
+    worker: Worker,
+    me: bool,
+    allocated: Tuple[int, Dict[int, int]],
+    cluster_kv_transfer_ifname: Optional[str] = None,
+) -> bytes:
+    """Reuse pre-serialized ``WorkerPublic`` JSON bytes on a detached cached
+    ``Worker`` so frequent worker identity polls avoid repeated Pydantic
+    projection and FastAPI ``jsonable_encoder`` work."""
+    ram, vram = allocated
+    cache_key = (
+        me,
+        ram,
+        tuple(sorted(vram.items())) if vram else (),
+        cluster_kv_transfer_ifname,
+    )
+    json_cache = getattr(worker, "_public_json_cache", None)
+    if json_cache is not None and cache_key in json_cache:
+        return json_cache[cache_key]
+    public = _cached_worker_public(worker, me, allocated, cluster_kv_transfer_ifname)
+    payload = public.model_dump_json(by_alias=True).encode("utf-8")
+    if json_cache is None:
+        json_cache = {}
+        worker._public_json_cache = json_cache
+    elif len(json_cache) >= 8:
+        json_cache.clear()
+    json_cache[cache_key] = payload
+    return payload
+
+
 @router.get("/{id}", response_model=WorkerPublic)
 async def get_worker(
     user: CurrentUserDep,
     ctx: TenantContextDep,
-    session: SessionDep,
     id: int,
 ):
-    worker = await Worker.one_by_id(session, id)
+    # Served from WorkerService.get_by_id's 15s-TTL cache (evicted locally on
+    # ORM commit; status flushes write through with 15s TTL in HA / 35s on
+    # single-node).
+    worker = await WorkerService().get_by_id(id)
     assert_resource_visible(ctx, worker, not_found_message="worker not found")
     me = user.worker is not None and user.worker.id == worker.id
-    return to_worker_public(worker, me, await _lookup_allocated(worker.id))
+    cluster_kv_transfer_ifname = None
+    if me and worker.deleted_at is None and worker.cluster_id is not None:
+        cluster = await ClusterService().get_by_id(worker.cluster_id)
+        if cluster is not None and cluster.deleted_at is None and cluster.worker_config:
+            cluster_kv_transfer_ifname = cluster.worker_config.kv_transfer_ifname
+    payload = _cached_worker_public_json(
+        worker, me, await _lookup_allocated(worker.id), cluster_kv_transfer_ifname
+    )
+    return Response(content=payload, media_type="application/json")
 
 
 @router.get("/{id}/dashboard")
@@ -454,6 +532,31 @@ async def get_worker_dashboard(
         dashboard_url = f"{dashboard_url}?{urlencode(query_params)}"
 
     return RedirectResponse(url=dashboard_url, status_code=302)
+
+
+def _maintenance_with_server_liveness(
+    maintenance: Optional[Maintenance],
+    existing: Optional[Worker],
+    proxy_mode: Optional[ModelInstanceProxyModeEnum],
+) -> Optional[Maintenance]:
+    if maintenance is None:
+        return None
+    heartbeat_lost = (
+        True
+        if existing is not None
+        and existing.maintenance is not None
+        and existing.maintenance.enabled
+        and existing.maintenance.worker_proxy_heartbeat_lost is True
+        and maintenance.enabled
+        and proxy_mode == ModelInstanceProxyModeEnum.WORKER
+        and is_heartbeat_offline(existing, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[0]
+        else None
+    )
+    if maintenance.worker_proxy_heartbeat_lost == heartbeat_lost:
+        return maintenance
+    return maintenance.model_copy(
+        update={"worker_proxy_heartbeat_lost": heartbeat_lost}
+    )
 
 
 def update_worker_data(
@@ -498,6 +601,7 @@ def update_worker_data(
                     **existing.labels,
                     **worker_in.labels,
                 },
+                "gpu_device_configs": existing.gpu_device_configs,
                 "cluster_id": existing.cluster_id,
                 # worker_uuid is server-assigned identity and the route
                 # ownership key in the proxy plane. A re-registration may
@@ -530,6 +634,11 @@ def update_worker_data(
         )
         if cluster is not None:
             to_create_worker.cluster = cluster
+    to_create_worker.maintenance = _maintenance_with_server_liveness(
+        to_create_worker.maintenance,
+        existing,
+        to_create_worker.proxy_mode,
+    )
     to_create_worker.compute_state()
     return to_create_worker
 
@@ -750,11 +859,15 @@ def _resolve_create_worker_cluster_id(user: Principal, worker_in: WorkerCreate) 
 
 
 def _build_worker_config_dict(cluster: Cluster) -> Dict[str, Any]:
-    sensitive_fields = set(SensitivePredefinedConfig.model_fields.keys())
+    # Only startup settings belong in the configuration applied at registration.
+    startup_fields = (
+        PredefinedConfig.model_fields.keys()
+        - SensitivePredefinedConfig.model_fields.keys()
+    )
     worker_config = (
         {}
         if cluster.worker_config is None
-        else cluster.worker_config.model_dump(exclude=sensitive_fields)
+        else cluster.worker_config.model_dump(include=startup_fields)
     )
     # ``system_default_container_registry`` now lives in its own column on
     # the cluster; inject the cluster value (then the server-wide default)
@@ -766,6 +879,17 @@ def _build_worker_config_dict(cluster: Cluster) -> Dict[str, Any]:
     effective_registry = cluster_registry or cfg_registry
     if effective_registry:
         worker_config["system_default_container_registry"] = effective_registry
+    # Standalone workers do not inherit the server process's Config. Resolve
+    # the namespace fallback here so their inference images stay consistent
+    # with the worker image named during registration.
+    cluster_namespace = (
+        cluster.worker_config.container_namespace if cluster.worker_config else None
+    )
+    effective_namespace = (
+        cluster_namespace if cluster_namespace is not None else cfg.container_namespace
+    )
+    if effective_namespace is not None:
+        worker_config["container_namespace"] = effective_namespace
     return worker_config
 
 
@@ -802,6 +926,7 @@ async def _persist_worker_registration(
     if existing_worker is not None:
         if to_create_apikey is not None:
             new_worker.token = new_token
+        new_worker.model_fields_set.discard("kv_transfer_ifname")
         # Registration reconciles only the owner derived from the worker's
         # authorized cluster; request fields cannot select the new owner.
         if existing_worker.cluster_id != cluster.id:
@@ -832,6 +957,7 @@ async def _persist_worker_registration(
         await ApiKey.create(session=session, source=to_create_apikey, auto_commit=False)
     if cluster.state != ClusterStateEnum.READY:
         cluster.state = ClusterStateEnum.READY
+        await populate_cluster_summary_counts(session, cluster)
         await cluster.update(session=session, auto_commit=False)
     await session.commit()
     return worker
@@ -865,6 +991,47 @@ async def _registration_instances(session, worker):
         return result.all()
 
 
+async def _load_registration_candidate_workers(
+    session: AsyncSession, cluster_id: int, worker_in: WorkerCreate
+) -> List[Worker]:
+    """Fetch only workers that can match identity, name conflict, or suffix
+    allocation for this registration, avoiding a full-table scan with GPU
+    status payloads.
+
+    Keep matching predicates in sync with ``get_existing_worker``,
+    ``check_worker_name_conflict``, and ``retry_create_worker`` (name checks
+    intentionally span all clusters).
+    """
+    candidate_conditions = []
+    target_name = worker_in.name or worker_in.hostname
+    if target_name:
+        candidate_conditions.append(Worker.name == target_name)
+        candidate_conditions.append(
+            col(Worker.name).startswith(f"{target_name}-", autoescape=True)
+        )
+    if worker_in.external_id is not None:
+        candidate_conditions.append(
+            and_(
+                Worker.cluster_id == cluster_id,
+                Worker.external_id == worker_in.external_id,
+            )
+        )
+    if worker_in.worker_uuid is not None:
+        candidate_conditions.append(
+            and_(
+                Worker.cluster_id == cluster_id,
+                Worker.worker_uuid == worker_in.worker_uuid,
+            )
+        )
+    extra_conditions = [or_(*candidate_conditions)] if candidate_conditions else None
+    return await Worker.all_by_fields(
+        session,
+        {"deleted_at": None},
+        extra_conditions=extra_conditions,
+        options=[defer(Worker.status)],
+    )
+
+
 @router.post("", response_model=WorkerRegistrationPublic)
 async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
     cluster_id = _resolve_create_worker_cluster_id(user, worker_in)
@@ -872,7 +1039,9 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
         # End discovery before locking the Worker so MySQL repeatable reads
         # include assignments committed before that lock was acquired.
         async with async_session() as session:
-            all_workers = await Worker.all_by_fields(session, {"deleted_at": None})
+            all_workers = await _load_registration_candidate_workers(
+                session, cluster_id, worker_in
+            )
         async with async_session() as session:
             existing_worker = get_existing_worker(cluster_id, worker_in, all_workers)
             check_existing_worker_ownership(user, existing_worker)
@@ -967,6 +1136,10 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
                 worker_dump["worker_config"] = (
                     PredefinedConfigNoDefaults.model_validate(worker_config)
                 )
+                global_config = get_global_config()
+                worker_dump["trace_proxy_enabled"] = bool(
+                    global_config and global_config.get_trace_ingest_url()
+                )
                 return WorkerRegistrationPublic.model_validate(worker_dump)
             except Exception as e:
                 await session.rollback()
@@ -982,16 +1155,19 @@ async def update_worker(
     id: int,
     worker_in: WorkerUpdate,
 ):
-    worker = await Worker.one_by_id(session, id)
+    worker = await Worker.one_by_id(session, id, for_update=True, refresh=True)
     if worker is not None and worker.deleted_at is not None:
         worker = None
     assert_resource_visible(ctx, worker, not_found_message="worker not found")
     assert_org_owned_writable(ctx, worker, resource_label="worker")
 
-    patch = worker_in.model_dump()
+    patch = worker_in.model_dump(exclude_unset=True)
     if worker_in.maintenance is not None:
-        worker.maintenance = worker_in.maintenance
+        worker.maintenance = _maintenance_with_server_liveness(
+            worker_in.maintenance, worker, worker.proxy_mode
+        )
         worker.compute_state()
+        patch["maintenance"] = worker.maintenance
         patch["state"] = worker.state
     try:
         await WorkerService(session).update(worker, patch)
@@ -1003,7 +1179,7 @@ async def update_worker(
 
 @router.delete("/{id}")
 async def delete_worker(
-    ctx: TenantContextDep, session: SessionDep, id: int, request: Request = None
+    request: Request, ctx: TenantContextDep, session: SessionDep, id: int
 ):
     # ``Worker.system_principal`` is a ``cascade="delete"`` relationship
     # declared ``lazy="noload"``; ``_handle_cascade_delete`` reads it off the
@@ -1017,11 +1193,7 @@ async def delete_worker(
         worker = None
     assert_resource_visible(ctx, worker, not_found_message="worker not found")
     assert_org_owned_writable(ctx, worker, resource_label="worker")
-    # ComputeMaster releases the tunnel only after deletion succeeds.
-    # https://github.com/7dragon-ball/gpustack/pull/1
-    from gpustack.fork.message_server import release_worker_tunnel
-
-    worker_uuid = getattr(worker, "worker_uuid", None)
+    worker_uuid = worker.worker_uuid
     try:
         soft = worker.external_id is not None
         await WorkerService(session).delete(worker, soft=soft)
@@ -1029,7 +1201,34 @@ async def delete_worker(
         raise
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to delete worker: {e}")
-    await release_worker_tunnel(request, worker_uuid)
+
+    # The deleted worker's tunnel keeps its CIDR claims reserved until its
+    # socket reports a disconnect, which a half-open tunnel may never do.
+    # Free them now, or a re-registered worker on the same address is rejected
+    # as a foreign claim until the server restarts.
+    handler = getattr(request.app.state, "message_server_handler", None)
+    if handler is not None:
+        if not worker_uuid:
+            logger.warning(
+                f"Skipping tunnel claim release for deleted worker {id}: "
+                "worker has no worker_uuid"
+            )
+        else:
+            # Tell every replica first: the tunnel may be held by another
+            # one, which only learns of the delete through the bus.
+            try:
+                await publish_worker_tunnel_release(worker_uuid)
+            except Exception as e:
+                logger.error(
+                    f"Failed to announce tunnel release for worker "
+                    f"{worker_uuid}: {e}"
+                )
+            try:
+                await handler.force_release(uuid.UUID(worker_uuid))
+            except Exception as e:
+                logger.error(
+                    f"Failed to release tunnel claims for worker {worker_uuid}: {e}"
+                )
 
 
 async def create_worker_status(user: CurrentUserDep, input: WorkerStatusStored):

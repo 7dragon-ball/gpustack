@@ -26,9 +26,39 @@ class _ModelRegistry:
 
     _REGISTRY: Dict[str, Callable[[], Optional[Type]]] = {
         'worker': lambda: _import_model('gpustack.schemas.workers', 'Worker'),
+        'gpudevice': lambda: _import_model('gpustack.schemas.gpu_devices', 'GPUDevice'),
         'model': lambda: _import_model('gpustack.schemas.models', 'Model'),
         'modelinstance': lambda: _import_model(
             'gpustack.schemas.models', 'ModelInstance'
+        ),
+        'cacheservice': lambda: _import_model(
+            'gpustack.schemas.cache_services', 'CacheService'
+        ),
+        'cacheserviceinstance': lambda: _import_model(
+            'gpustack.schemas.cache_services', 'CacheServiceInstance'
+        ),
+        'gpuinstance': lambda: _import_model(
+            'gpustack.schemas.gpu_instances', 'GPUInstance'
+        ),
+        'gpuinstancepersistentvolume': lambda: _import_model(
+            'gpustack.schemas.gpu_instance_persistent_volumes',
+            'GPUInstancePersistentVolume',
+        ),
+        'gpuinstancepersistentvolumetype': lambda: _import_model(
+            'gpustack.schemas.gpu_instance_persistent_volume_types',
+            'GPUInstancePersistentVolumeType',
+        ),
+        'gpuinstancesshpublickey': lambda: _import_model(
+            'gpustack.schemas.gpu_instance_ssh_public_keys',
+            'GPUInstanceSSHPublicKey',
+        ),
+        'gpuinstancetemplate': lambda: _import_model(
+            'gpustack.schemas.gpu_instance_templates',
+            'GPUInstanceTemplate',
+        ),
+        'gpuinstancetype': lambda: _import_model(
+            'gpustack.schemas.gpu_instance_types',
+            'GPUInstanceType',
         ),
         'modelfile': lambda: _import_model('gpustack.schemas.model_files', 'ModelFile'),
         'modelroute': lambda: _import_model(
@@ -55,6 +85,11 @@ class _ModelRegistry:
         'principal': lambda: _import_model('gpustack.schemas.principals', 'Principal'),
         'user': lambda: _import_model('gpustack.schemas.users', 'User'),
         'apikey': lambda: _import_model('gpustack.schemas.api_keys', 'ApiKey'),
+        # A class is an input to the gateway's tables like a key is, and is
+        # written on whichever server served the request.
+        'requestpriorityclass': lambda: _import_model(
+            'gpustack.schemas.request_priority_classes', 'RequestPriorityClass'
+        ),
         'benchmark': lambda: _import_model('gpustack.schemas.benchmark', 'Benchmark'),
         'inferencebackend': lambda: _import_model(
             'gpustack.schemas.inference_backend', 'InferenceBackend'
@@ -73,6 +108,9 @@ class _ModelRegistry:
         ),
         'inferencerunnersource': lambda: _import_model(
             'gpustack.schemas.runner_source', 'InferenceRunnerSource'
+        ),
+        'routerimagesource': lambda: _import_model(
+            'gpustack.schemas.router_source', 'RouterImageSource'
         ),
         'cacheprovidersource': lambda: _import_model(
             'gpustack.schemas.cache_provider_source', 'CacheProviderSource'

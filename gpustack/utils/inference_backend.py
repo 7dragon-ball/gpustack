@@ -1,0 +1,321 @@
+"""Resolve backend definitions within the deployment owner's scope."""
+
+from typing import Dict, Iterable, List, Mapping, Optional, Set, Tuple
+
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from gpustack.schemas.inference_backend import (
+    InferenceBackend,
+    VersionConfig,
+    VersionConfigDict,
+    is_built_in_backend,
+)
+from gpustack.utils.command import BackendSeed
+from gpustack.schemas.models import (
+    BackendEnum,
+    ModelSpecBase,
+    RoleNameEnum,
+    frozen_backend_family,
+    get_backend,
+    role_backend_field,
+)
+
+ScopedBackendFamilies = Mapping[Optional[int], Mapping[str, str]]
+
+_IDENTITY_FIELDS = {
+    'backend_name',
+    'owner_principal_id',
+    'version_configs',
+    'id',
+    'created_at',
+    'updated_at',
+    'deleted_at',
+}
+
+
+def _declared_frameworks(config: VersionConfig) -> Set[str]:
+    return {
+        value.strip().lower()
+        for value in [config.custom_framework, *(config.built_in_frameworks or [])]
+        if value and value.strip()
+    }
+
+
+def version_config_supports_framework(
+    config: VersionConfig, gpu_type: Optional[str]
+) -> bool:
+    """Require explicit runtime support when selecting a Worker or recipe version."""
+    frameworks = _declared_frameworks(config)
+    return "cpu" in frameworks or (gpu_type or "").strip().lower() in frameworks
+
+
+def version_config_frameworks(config: VersionConfig) -> Set[str]:
+    """Return the accelerator frameworks required by a configured image."""
+    frameworks = _declared_frameworks(config)
+    # CPU images and unspecified frameworks impose no catalog or PD restriction.
+    return set() if "cpu" in frameworks else frameworks
+
+
+def version_config_matches_worker_gpu_types(
+    version_config: VersionConfig,
+    worker_gpu_types: Optional[Set[str]],
+) -> bool:
+    """Keep all versions until a Worker has reported its inventory."""
+    if worker_gpu_types is None:
+        return True
+    frameworks = version_config_frameworks(version_config)
+    return not frameworks or not frameworks.isdisjoint(worker_gpu_types)
+
+
+def merge_backend_definitions(
+    platform: Optional[InferenceBackend], owner: Optional[InferenceBackend]
+) -> Optional[InferenceBackend]:
+    """Merge one owner's overrides over Platform defaults without mutating rows."""
+    if owner is None:
+        return platform
+    if platform is None:
+        return owner
+    # A pydantic copy of a table model shares its SQLAlchemy InstanceState.
+    # Revalidation creates a transient object that cannot dirty the source row.
+    merged = InferenceBackend.model_validate(owner.model_dump())
+    for name in type(owner).model_fields:
+        if name not in _IDENTITY_FIELDS and getattr(merged, name) is None:
+            setattr(merged, name, getattr(platform, name))
+    # Shared catalogs use union semantics: an Org's disabled override must not
+    # hide a Platform-enabled backend or its shared versions.
+    merged.enabled = bool(owner.enabled) or bool(platform.enabled)
+    merged.is_built_in = owner.is_built_in or platform.is_built_in
+    merged.version_configs = VersionConfigDict(
+        root={
+            **(platform.version_configs.root if platform.version_configs else {}),
+            **(owner.version_configs.root if owner.version_configs else {}),
+        }
+    )
+    return merged
+
+
+async def load_backend_definition(
+    session: AsyncSession,
+    backend_name: str,
+    owner_principal_id: Optional[int],
+    *,
+    cached: bool = False,
+) -> Optional[InferenceBackend]:
+    """Load a Platform definition and its override for the given owner."""
+    if cached:
+        scopes = {
+            backend.owner_principal_id: backend
+            for backend in await InferenceBackend.cached_all()
+            if backend.backend_name == backend_name
+            and backend.owner_principal_id in (None, owner_principal_id)
+        }
+        platform = scopes.get(None)
+        owner = (
+            scopes.get(owner_principal_id) if owner_principal_id is not None else None
+        )
+    else:
+        platform = await InferenceBackend.one_by_fields(
+            session, {'backend_name': backend_name, 'owner_principal_id': None}
+        )
+        owner = (
+            await InferenceBackend.one_by_fields(
+                session,
+                {
+                    'backend_name': backend_name,
+                    'owner_principal_id': owner_principal_id,
+                },
+            )
+            if owner_principal_id is not None
+            else None
+        )
+    return merge_backend_definitions(platform, owner)
+
+
+def independent_engine_backends(model: ModelSpecBase) -> List[str]:
+    """List distinct independent backend definitions used by the deployment."""
+    names = [get_backend(model)]
+    names.extend(
+        role.backend
+        for role in model.roles or []
+        if role.backend
+        and role.name
+        not in (RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value)
+    )
+    return [name for name in dict.fromkeys(names) if not is_built_in_backend(name)]
+
+
+async def load_model_backend_definitions(
+    session: AsyncSession,
+    model: ModelSpecBase,
+    owner_principal_id: Optional[int],
+    *,
+    cached: bool,
+) -> List[Optional[InferenceBackend]]:
+    """Load distinct independent engine definitions in the given owner scope."""
+    return [
+        await load_backend_definition(session, name, owner_principal_id, cached=cached)
+        for name in independent_engine_backends(model)
+    ]
+
+
+def backend_family_from_definition(
+    backend_name: str,
+    definition: Optional[InferenceBackend],
+    *,
+    role: Optional[str] = None,
+) -> str:
+    """Keep built-in and router identities independent of engine declarations."""
+    if (
+        not backend_name
+        or is_built_in_backend(backend_name)
+        or role in (RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value)
+    ):
+        return backend_name
+    if definition is None or definition.backend_name != backend_name:
+        return backend_name
+    return definition.backend_family or backend_name
+
+
+def backend_family_for_launch(
+    model: ModelSpecBase,
+    definition: Optional[InferenceBackend],
+    *,
+    role: Optional[str] = None,
+) -> str:
+    """Use the bound engine on a role projection, even after a catalog refresh."""
+    if role not in (RoleNameEnum.ROUTER, RoleNameEnum.KV_CONDUCTOR):
+        if frozen := frozen_backend_family(model):
+            return frozen
+    return backend_family_from_definition(get_backend(model), definition, role=role)
+
+
+async def resolve_backend_family_name(
+    session: AsyncSession,
+    backend_name: str,
+    owner_principal_id: Optional[int],
+    *,
+    cached: bool = True,
+) -> str:
+    """Resolve one engine family in the deployment owner's scope."""
+    if not backend_name or is_built_in_backend(backend_name):
+        return backend_name
+    definition = await load_backend_definition(
+        session, backend_name, owner_principal_id, cached=cached
+    )
+    return backend_family_from_definition(backend_name, definition)
+
+
+async def load_model_backend_families(
+    session: AsyncSession,
+    model: ModelSpecBase,
+    owner_principal_id: Optional[int] = None,
+    *,
+    cached: bool = True,
+) -> Dict[str, BackendEnum]:
+    """Return declared families for the deployment and its engine roles."""
+    owner = (
+        owner_principal_id
+        if owner_principal_id is not None
+        else getattr(model, "owner_principal_id", None)
+    )
+    definitions = await load_model_backend_definitions(
+        session, model, owner, cached=cached
+    )
+    return {
+        definition.backend_name: definition.backend_family
+        for definition in definitions
+        if definition is not None and definition.backend_family is not None
+    }
+
+
+async def load_model_backend_seeds(
+    session: AsyncSession,
+    model: ModelSpecBase,
+    owner_principal_id: Optional[int] = None,
+    *,
+    cached: bool = True,
+) -> Dict[Tuple[str, Optional[str]], BackendSeed]:
+    """What each backend version of the deployment seeds, by name.
+
+    What the worker starts the engine with where the deployment has no run
+    command of its own: the gateway reads the same words, so the two cannot
+    disagree about a scheduling policy a backend version names. The default
+    parameters ride along for the PD plan to resolve into each role's words
+    -- a plain launcher applies none -- and both halves are what the seed
+    holds, whoever consumes them. A backend whose definition is not found is
+    left out.
+    """
+    owner = (
+        owner_principal_id
+        if owner_principal_id is not None
+        else getattr(model, "owner_principal_id", None)
+    )
+    roles = [
+        role
+        for role in (getattr(model, "roles", None) or [])
+        if role.name not in (RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value)
+    ]
+    seeds: Dict[Tuple[str, Optional[str]], BackendSeed] = {}
+    for role in roles or [None]:
+        name = get_backend(model, role)
+        version = (
+            role_backend_field(role, "backend_version", model.backend_version)
+            if role is not None
+            else model.backend_version
+        )
+        if (name, version) in seeds:
+            continue
+        definition = await load_backend_definition(session, name, owner, cached=cached)
+        if definition is None:
+            continue
+        configs = definition.version_configs.root
+        if version and version not in configs:
+            # A version the definition carries no configuration for -- a
+            # runner-selected one, or one a catalog refresh removed after the
+            # deployment was set. ``build_versioned_command_args`` resolves
+            # such a plain engine strictly: it reads ``root.get(version)``,
+            # finds nothing, and falls to the backend's default command (or
+            # the image entrypoint), never to another version's command.
+            # ``get_run_command`` would instead return the latest version's,
+            # which could name a scheduling policy the running engine never
+            # got -- so the seed matches the strict resolution here.
+            command = definition.default_run_command or None
+        else:
+            try:
+                command = definition.get_run_command(version) or None
+            except Exception:  # noqa: BLE001 -- no default version to resolve
+                command = definition.default_run_command or None
+        defaults = definition.default_backend_param or []
+        # The container entrypoint the worker prepends to the arguments: the
+        # same call ``_get_configured_entrypoint`` makes, so a scheduling flag
+        # written there -- the version's or the backend default -- is read
+        # here too rather than missed.
+        entrypoint = definition.get_container_entrypoint(version) or []
+        if command or defaults or entrypoint:
+            seeds[(name, version)] = BackendSeed(
+                run_command=command,
+                parameters=list(defaults),
+                entrypoint=list(entrypoint),
+            )
+    return seeds
+
+
+async def load_scoped_backend_families(
+    session: AsyncSession, models: Iterable[ModelSpecBase]
+) -> Dict[Optional[int], Dict[str, BackendEnum]]:
+    """Resolve each backend once per owner for a batch of deployments."""
+    names_by_owner: Dict[Optional[int], set[str]] = {}
+    for model in models:
+        owner = getattr(model, "owner_principal_id", None)
+        names_by_owner.setdefault(owner, set()).update(
+            independent_engine_backends(model)
+        )
+    result = {}
+    for owner, names in names_by_owner.items():
+        families = {}
+        for name in sorted(names):
+            family = await resolve_backend_family_name(session, name, owner)
+            if family != name:
+                families[name] = BackendEnum(family)
+        result[owner] = families
+    return result

@@ -25,7 +25,7 @@ GPUStack 支持按集群管理 Worker，并提供多种集群类型。可以通�
    - `Specify the worker IP`，或让 Worker `Auto-detect the Worker IP`。确保 GPUStack Server 可以访问 Worker IP。
    - 为 Worker 容器指定 `Additional Volume Mount`。此挂载路径可以用于复用已有模型文件。
 
-7. 执行 `Run command`，创建并启动 Worker 容器。复制 Bash 脚本并在你的环境中运行。
+7. 在 `Run command` 中复制生成的命令，并在 Worker 节点上运行。自行编写命令时，可通过 `--token` 传入集群注册令牌，也可在 Worker 容器中设置 `GPUSTACK_TOKEN`。
 
 集群创建后也可以添加 Worker。
 
@@ -60,10 +60,12 @@ GPUStack 支持按集群管理 Worker，并提供多种集群类型。可以通�
 `Advanced` 设置提供以下 Kubernetes 部署选项：
 
 - `Namespace`——生成的集群清单使用的 Kubernetes 命名空间。留空时使用 `gpustack-system`。
-- `Volume Mounts`——挂载到每个 Worker Pod 的额外卷。为每个挂载指定 `Volume Name`、`Container Path` 和 `Read Only` 标记，然后选择 `Source Type`：
+- `Volume Mounts`——挂载到每个 Worker Pod 的卷。第一项保留给 gpustack 数据目录，由服务端管理；其余各项由你自行配置，为每个挂载指定 `Volume Name`、`Container Path` 和 `Read Only` 标记，然后选择 `Source Type`：
     - `Host Path`——节点上的路径，并指定 `Path Type`（例如 `Directory`、`Directory (create if not exists)`、`File`、`Socket`、`Character Device`、`Block Device`）。
     - `Persistent Volume Claim (PVC)`——已有的 `PVC Name`，可选只读。
     - `ConfigMap`——`ConfigMap Name`，可标记为可选。
+
+    保留项始终位于第一位，名称始终为 `gpustack-data-dir`，始终以读写方式挂载到 `/var/lib/gpustack`，并且始终使用 `Host Path` 源——UI 会锁定这些字段，只允许编辑节点上的路径，服务端在每次保存时都会重写它们。它不能被删除、调整顺序或改用其他源类型。通过 API 提交的 `k8s_options` 必须在该位置携带它：不携带的请求会被拒绝而不是被补全，因为 `k8s_options` 会整体替换已保存的选项，而缺少该保留项的请求通常同时丢掉了 `Namespace` 和 `GPU Service` 设置。在更新中不提交 `k8s_options`，即表示“保持已保存的选项不变”。已保存选项中没有该保留项的集群，按[无法保存 Kubernetes 集群设置](../troubleshooting.md#kubernetes-cluster-settings-cannot-be-saved)中的说明修复。
 - `Image Credentials`——从私有镜像仓库拉取 GPUStack 镜像时使用的镜像拉取 Secret。为每个条目指定 `Registry`、`Username` 和 `Password`。
 - `Node Selector`——将此集群的 GPUStack 工作负载限制到标签匹配的节点。它作为 chart 的 `global.nodeSelector` 传递，各组件会回退使用此值，因此会作用于 Worker DaemonSet、Operator，以及支持此设置的 Operator 版本所部署的组件（Kueue、Node Feature Discovery 控制平面、CSI 控制器）。两类工作负载有意排除：一类是必须覆盖所服务节点的组件（Node Feature Discovery 标签组件、CSI 节点插件），因为限制它们会导致其他节点没有标签，包括 Worker 自身选择所依据的标签；另一类是 chart 安装钩子，它们在 release 存在之前运行，无法等待 release 自身应用的标签。Worker DaemonSet 会同时保留 GPU 厂商标签和这些标签，节点必须同时匹配。
 - `Default Container Registry`——解析此集群 GPUStack 镜像所使用的默认镜像仓库。未设置时回退到 GPUStack Server 默认值（占位值为 `docker.io`）。
@@ -304,10 +306,12 @@ cache_dir: "/var/lib/gpustack/cache"
 log_dir: "/var/lib/gpustack/log"
 bin_dir: "/var/lib/gpustack/bin"
 # ========= container & image ===========
+container_namespace: "gpustack"
 image_name_override: "gpustack/gpustack:main"
 image_repo: "gpustack/gpustack"
 # ========= service & networking ===========
 worker_ifname: en0
+# kv_transfer_ifname: "ens5f0"
 worker_port: 10150
 worker_metrics_port: 10151
 disable_worker_metrics: false
@@ -325,9 +329,13 @@ enable_hf_transfer: false
 insecure_tls: false
 ```
 
+`kv_transfer_ifname` 用于设置内置 vLLM NIXL 和 SGLang NIXL 部署在集群内传输 KV 缓存时的默认设备。如果节点的接口名称不同，请通过 **编辑节点**为各节点选择本机设备。参见 [KV 传输接口](pd-disaggregation.md#the-kv-transfer-interface)。
+
 上方 YAML 列出了 `Worker Configuration YAML` 当前支持的全部选项。各选项的含义参见完整的 GPUStack [配置文件文档](../cli-reference/start.md#config-file)。`proxy_mode` 选项控制 GPUStack Server 访问 Worker 的方式，参见 [Worker 连接模式](#worker-connection-modes)。
 
-`Docker` 和 `Kubernetes` 集群的默认容器镜像仓库都不再于此设置；请通过 `Advanced` 设置中的集群级 `Default Container Registry` 选项配置。对于 `Kubernetes` 集群，命名空间同样通过 `Namespace` 选项配置（参见 [Kubernetes 集群选项](#kubernetes-cluster-options)）。
+`container_namespace` 用于替换 GPUStack 默认 Worker、Runner 和 Runtime 镜像的 `gpustack` 命名空间。例如，将集群的 `Default Container Registry` 设置为 `registry.example.com`，并设置 `container_namespace: gpustack-ai` 后，默认 Worker 镜像解析为 `registry.example.com/gpustack-ai/gpustack:<version>`，Runner 和 Runtime 镜像分别解析到 `registry.example.com/gpustack-ai/runner` 和 `registry.example.com/gpustack-ai/runtime` 下。显式设置的 `image_name_override` 优先于此配置；显式设置的集群 `image_repo` 仅覆盖 Worker 镜像，Runner 和 Runtime 镜像仍使用 `container_namespace`。
+
+`Docker` 和 `Kubernetes` 集群的默认容器镜像仓库不在此 YAML 中设置；请通过 `Advanced` 设置中的集群级 `Default Container Registry` 选项配置。对于 `Kubernetes` 集群，`Namespace` 选项控制的是 Kubernetes 资源命名空间，而不是容器镜像命名空间（参见 [Kubernetes 集群选项](#kubernetes-cluster-options)）。
 
 ## Worker 连接模式 { #worker-connection-modes }
 
@@ -338,6 +346,10 @@ insecure_tls: false
 - `tunnel`——Worker 保持一条到 GPUStack Server 的**出站** WebSocket 连接，GPUStack Server 仅通过该隧道访问 Worker。Worker 无法接受来自 GPUStack Server 的入站连接时，请使用此模式。
 
 GPUStack Server 内嵌 Worker 默认为 `direct`，独立 Worker 默认为 `worker`。
+
+!!! note
+
+    无论使用哪种代理模式，在 Kubernetes 部署中 Worker 的 `--server-url`（注册、心跳、watch 以及 tunnel WebSocket）都应**不经过 Higress 网关**直达 Server：若指向网关的 ingress 地址，网关重启或被 OOMKill 会让所有 Worker 同时断连，后果见 [Worker 直连 Server](../installation/helm.md#connecting-workers-directly-to-the-server)。优先使用 Server 的集群内 Service 地址。Docker 与嵌入式部署有所不同：那里 Server 的 `port`（默认 80）本身就是嵌入式 Higress 监听端口，API 监听在 `api_port`（默认 30080），因此默认的 Add Worker 命令（使用请求 Host）会让 Worker 经由网关连接；只有在 Worker 能访问 API 端口时才把它用于 `--server-url`。
 
 ### 隧道模式（Worker 位于防火墙或 NAT 后） { #tunnel-mode-worker-behind-a-firewall-or-nat }
 

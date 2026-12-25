@@ -1,19 +1,24 @@
 import argparse
 import asyncio
+import gc
 import json
 import logging
 import multiprocessing
 import os
 import sys
-from typing import Any, Dict
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator
+from urllib.parse import urlsplit
 
 import yaml
+from pydantic_settings import EnvSettingsSource
 
 from gpustack.config.config import set_global_config
 from gpustack import envs
 from gpustack.extension import Plugin, iter_plugin_classes, resolve_version_info
-from gpustack.logging import setup_logging
+from gpustack.logging import setup_application_logging
 from gpustack.utils.envs import get_gpustack_env, get_gpustack_env_bool
+from gpustack.utils.task import run_asyncio
 from gpustack.worker.worker import Worker
 from gpustack.config import Config
 from gpustack.server.server import Server
@@ -128,8 +133,14 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
     common_group.add_argument(
         "--system-default-container-registry",
         type=str,
-        help="Default container registry for GPUStack to pull system and inference images. The default is 'docker.io'. Keep all GPUStack business images under the 'gpustack' namespace; if a multi-level namespace is required, keep 'gpustack' as the last level (e.g. 'awesome.com/amazing-group/amazing-subgroup/gpustack') and set this to the parent path (e.g. 'awesome.com/amazing-group/amazing-subgroup'). If the images cannot stay under the 'gpustack' namespace (e.g. 'gpustack-ai'), adjust --image-repo and --benchmark-image-repo accordingly.",
+        help="Default container registry for GPUStack to pull system and inference images. The default is 'docker.io'. Keep all GPUStack business images under the 'gpustack' namespace; if a multi-level namespace is required, keep 'gpustack' as the last level (e.g. 'awesome.com/amazing-group/amazing-subgroup/gpustack') and set this to the parent path (e.g. 'awesome.com/amazing-group/amazing-subgroup'). If the images cannot stay under the 'gpustack' namespace, set the container_namespace config key to change it for GPUStack worker, runner and runtime images; use --image-repo and --benchmark-image-repo for repository-specific overrides.",
         default=get_gpustack_env("SYSTEM_DEFAULT_CONTAINER_REGISTRY"),
+    )
+    common_group.add_argument(
+        "--container-namespace",
+        type=str,
+        help="Default namespace for GPUStack worker, runner, runtime, benchmark and cache service images.",
+        default=get_gpustack_env("CONTAINER_NAMESPACE"),
     )
     common_group.add_argument(
         "--image-name-override",
@@ -185,6 +196,15 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         default=os.getenv("POD_NAMESPACE"),
     )
 
+    common_group.add_argument(
+        "-t",
+        "--token",
+        type=str,
+        help="Initial registration token for the server's built-in Default Cluster, "
+        "or the target cluster's registration token when starting a worker.",
+        default=get_gpustack_env("TOKEN"),
+    )
+
     server_group = parser_server.add_argument_group("Server settings")
 
     # Database settings
@@ -231,10 +251,44 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         ),
     )
     server_group.add_argument(
+        "--usage-ingest-port",
+        type=int,
+        help="Port to bind the gateway usage-ingest service to.",
+        default=get_gpustack_env("USAGE_INGEST_PORT"),
+    )
+    server_group.add_argument(
+        "--usage-ingest-address",
+        type=str,
+        help=(
+            "host:port the gateway sends usage reports to when the ingest "
+            "service runs outside this host, e.g. a Kubernetes Service. Set "
+            "together with --gateway-mode incluster or external; the embedded "
+            "gateway uses the loopback service."
+        ),
+        default=get_gpustack_env("USAGE_INGEST_ADDRESS"),
+    )
+    server_group.add_argument(
+        "--disable-usage-ingest",
+        action=OptionalBoolAction,
+        help=(
+            "Serve gateway usage reports from the API server instead of the "
+            "dedicated usage-ingest service."
+        ),
+        default=get_gpustack_env_bool("DISABLE_USAGE_INGEST"),
+    )
+    server_group.add_argument(
         "--bootstrap-password",
         type=str,
         help="Initial password for the default admin user. Random by default.",
         default=get_gpustack_env("BOOTSTRAP_PASSWORD"),
+    )
+    server_group.add_argument(
+        "--log-stream-timeout-seconds",
+        type=int,
+        help="Total timeout for live log requests in seconds. Defaults to the proxy "
+        "timeout (1800 seconds by default). Use 0 to disable the total timeout; "
+        "idle streams still time out after the proxy timeout.",
+        default=get_gpustack_env("LOG_STREAM_TIMEOUT_SECONDS"),
     )
     server_group.add_argument(
         "--ssl-keyfile",
@@ -261,6 +315,18 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         "this flag is retained for backwards compatibility with existing configurations "
         "and will be removed in a future release.",
         default=get_gpustack_env_bool("FORCE_AUTH_LOCALHOST"),
+    )
+    scheduler_validation_env = get_gpustack_env("SCHEDULER_VALIDATION")
+    server_group.add_argument(
+        "--scheduler-validation",
+        choices=("strict", "warn"),
+        default=(
+            scheduler_validation_env
+            if scheduler_validation_env and scheduler_validation_env.strip()
+            else None
+        ),
+        help="Enforce engine compatibility checks or warn and defer to the engine. "
+        "When unset, honor role and model preferences (strict by default).",
     )
     server_group.add_argument(
         "--disable-update-check",
@@ -340,6 +406,40 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
     )
 
     # Observability settings
+    common_group.add_argument(
+        "--disable-tracing",
+        action=OptionalBoolAction,
+        help="Disable GPUStack-managed trace export and embedded Tempo.",
+        default=get_gpustack_env_bool("DISABLE_TRACING"),
+    )
+    common_group.add_argument(
+        "--trace-otlp-endpoint",
+        type=str,
+        help="OTLP/gRPC host:port for exporting traces to an external receiver. Overrides embedded Tempo when set.",
+        default=get_gpustack_env("TRACE_OTLP_ENDPOINT"),
+    )
+    common_group.add_argument(
+        "--log-otlp-endpoint",
+        type=str,
+        help="Full OTLP/HTTP logs URL (e.g. http://<collector-host>:4318/v1/logs) to enable structured log collection and export.",
+        default=get_gpustack_env("LOG_OTLP_ENDPOINT"),
+    )
+    server_group.add_argument(
+        "--trace-query-url",
+        help="Tempo HTTP base URL for deployment request tracing.",
+        default=get_gpustack_env("TRACE_QUERY_URL"),
+    )
+    server_group.add_argument(
+        "--log-query-url",
+        help=(
+            "Loki HTTP base URL for querying exported system logs. "
+            "Set GPUSTACK_LOG_QUERY_AUTHORIZATION for HTTPS authentication."
+        ),
+    )
+    server_group.add_argument(
+        "--log-query-ca-file",
+        help="Custom CA bundle for HTTPS Loki queries.",
+    )
     server_group.add_argument(
         "--disable-builtin-observability",
         action=OptionalBoolAction,
@@ -417,6 +517,13 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         help='Allowlist for the X-Forwarded-Host header behind a reverse proxy. Specify the flag multiple times for multiple hosts. When unset, derived from --server-external-url. If both are unset, it defaults to "*" to trust any host (not recommended unless the server is only reachable via a trusted proxy).',
     )
 
+    server_group.add_argument(
+        "--jwt-token-expire-minutes",
+        type=int,
+        help="Lifetime of a Web UI session token in minutes. Defaults to 120.",
+        default=get_gpustack_env("JWT_TOKEN_EXPIRE_MINUTES"),
+    )
+
     # OIDC settings
     server_group.add_argument(
         "--oidc-issuer",
@@ -441,6 +548,12 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         type=str,
         help="The redirect URI configured in your OIDC application. This must be set to `<server-url>/auth/oidc/callback`.",
         default=get_gpustack_env("OIDC_REDIRECT_URI"),
+    )
+    server_group.add_argument(
+        "--oidc-pkce",
+        action=OptionalBoolAction,
+        help="Enable PKCE with S256 for OIDC login. Disabled by default.",
+        default=get_gpustack_env_bool("OIDC_PKCE"),
     )
     server_group.add_argument(
         "--oidc-skip-userinfo",
@@ -606,14 +719,54 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         default=get_gpustack_env("EXTERNAL_AUTH_POST_LOGOUT_REDIRECT_KEY"),
     )
 
+    for name, help_text in (
+        (
+            'max_total_bytes',
+            'Total benchmark archive capacity in bytes when the server first '
+            'initializes the shared policy. Use 0 for unlimited. Change the '
+            'active limit under Archive Storage on the Benchmarks page.',
+        ),
+        (
+            'retention_days',
+            'Benchmark archive retention in days. When unset, archives are '
+            'retained with the benchmark record.',
+        ),
+        (
+            'sample_step_seconds',
+            'Requested interval in seconds between saved benchmark monitoring points.',
+        ),
+        (
+            'source_interval_seconds',
+            'Effective interval in seconds at which the external Prometheus '
+            'sources used by benchmark charts are updated.',
+        ),
+        (
+            'flush_interval_seconds',
+            'Seconds between saved benchmark archive checkpoints. Final capture '
+            'is scheduled separately when the benchmark ends.',
+        ),
+        (
+            'settle_seconds',
+            'Seconds to wait for source metrics to finish arriving after the benchmark ends.',
+        ),
+        (
+            'max_concurrency',
+            'Maximum concurrent benchmark archive jobs per server.',
+        ),
+        (
+            'max_run_bytes',
+            'Maximum size in bytes for each of the compressed and uncompressed '
+            'forms of a benchmark archive.',
+        ),
+    ):
+        server_group.add_argument(
+            '--benchmark-archive-' + name.replace('_', '-'),
+            type=int,
+            help=help_text,
+            default=get_gpustack_env('BENCHMARK_ARCHIVE_' + name.upper()),
+        )
+
     worker_group = parser_server.add_argument_group("Worker settings")
-    worker_group.add_argument(
-        "-t",
-        "--token",
-        type=str,
-        help="Shared secret used to add a worker.",
-        default=get_gpustack_env("TOKEN"),
-    )
     worker_group.add_argument(
         "-s",
         "--server-url",
@@ -636,7 +789,11 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
     worker_group.add_argument(
         "--kv-transfer-ifname",
         type=str,
-        help="Network interface name carrying the KV transfer plane of disaggregated serving. Falls back to the auto-detected worker interface when this host has only one candidate interface; required on a multi-NIC host.",
+        help=(
+            "Interface for KV transfer in built-in vLLM NIXL and SGLang NIXL. "
+            "Takes a UCX device or comma-separated device list, such as ens5f0 or "
+            "mlx5_2:1,mlx5_3:1."
+        ),
         default=get_gpustack_env("KV_TRANSFER_IFNAME"),
     )
     worker_group.add_argument(
@@ -650,6 +807,12 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         type=int,
         help="Port to bind the worker to.",
         default=get_gpustack_env("WORKER_PORT"),
+    )
+    worker_group.add_argument(
+        "--worker-trace-proxy-port",
+        type=int,
+        help="Loopback port for the Worker OTLP trace proxy. Defaults to a persistent automatically assigned port.",
+        default=get_gpustack_env("WORKER_TRACE_PROXY_PORT"),
     )
     worker_group.add_argument(
         "--service-port-range",
@@ -726,7 +889,8 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         "--proxy-mode",
         type=str,
         help="Proxy mode for server accessing model instances: "
-        "direct (server connects directly) or worker (via worker proxy). "
+        "direct (server connects directly), worker (via worker proxy), "
+        "or tunnel (worker dials out to the server; for workers behind firewall/NAT). "
         "Default value is direct for embedded worker, and worker for standalone worker.",
     )
 
@@ -790,7 +954,7 @@ def run(args: argparse.Namespace):
     try:
         cfg = parse_args(args)
         export_insecure_tls_env(cfg)
-        setup_logging(cfg.debug)
+        setup_application_logging(cfg, "worker" if cfg.server_url else "server")
         debug_env_info()
         set_third_party_env(cfg=cfg)
         start_tracemalloc_if_enabled()
@@ -809,6 +973,36 @@ def run(args: argparse.Namespace):
         sys.exit(1)
 
 
+@contextmanager
+def server_gc_threshold() -> Iterator[None]:
+    """Apply an optional generation 2 threshold only in the server process."""
+    value = envs.SERVER_GC_THRESHOLD2
+    if value is None:
+        yield
+        return
+
+    original = gc.get_threshold()
+    try:
+        threshold = int(value)
+        if threshold <= 0:
+            raise ValueError
+        gc.set_threshold(original[0], original[1], threshold)
+    except (ValueError, OverflowError):
+        logger.warning(
+            "GPUSTACK_SERVER_GC_THRESHOLD2 must be a positive integer in range. "
+            "Keeping GC thresholds %s.",
+            original,
+        )
+        yield
+        return
+
+    try:
+        logger.info("Server GC thresholds: %s", gc.get_threshold())
+        yield
+    finally:
+        gc.set_threshold(*original)
+
+
 def run_server(cfg: Config):
     server = Server(
         config=cfg,
@@ -816,7 +1010,8 @@ def run_server(cfg: Config):
     )
 
     try:
-        asyncio.run(server.start())
+        with server_gc_threshold():
+            run_asyncio(server.start())
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     except Exception:
@@ -828,6 +1023,9 @@ def run_server(cfg: Config):
 def run_worker(cfg: Config):
     # Spawned workers initialize process-local tracing before allocating state.
     start_tracemalloc_if_enabled()
+    if not cfg.server_url:
+        # Embedded workers start in a new process; standalone workers use run()'s setup.
+        setup_application_logging(cfg, "worker")
     set_global_config(cfg)
     worker = Worker(cfg)
     worker.start()
@@ -838,7 +1036,7 @@ def load_config_from_yaml(yaml_file: str) -> Dict[str, Any]:
         return yaml.safe_load(file)
 
 
-def parse_args(args: argparse.Namespace) -> Config:
+def parse_args(args: argparse.Namespace, for_usage_ingest: bool = False) -> Config:
     config_data = {}
     if args.config_file:
         config_data.update(load_config_from_yaml(args.config_file))
@@ -848,6 +1046,24 @@ def parse_args(args: argparse.Namespace) -> Config:
     set_server_options(args, config_data)
     set_worker_options(args, config_data)
     _contribute_plugin_config(args, config_data)
+    if for_usage_ingest:
+        # Config.__init__ resolves the external-auth provider, which for OIDC
+        # fetches the discovery document over the network, and validates the
+        # TLS file settings. The ingest service authenticates reports with the
+        # derived gateway token over plain HTTP: it neither needs the
+        # provider nor should its startup depend on the IdP, and the TLS
+        # files the server mounts are not mounted in its pod.
+        for option in (
+            "oidc_issuer",
+            "saml_idp_server_url",
+            "cas_server_url",
+            "ssl_keyfile",
+            "ssl_certfile",
+            "ssl_ca_certfile",
+        ):
+            # None rather than absent, so an environment-provided value is
+            # overridden too.
+            config_data[option] = None
 
     try:
         cfg = Config(**config_data)
@@ -875,6 +1091,7 @@ def set_common_options(args, config_data: dict):
         "huggingface_token",
         "insecure_tls",
         "system_default_container_registry",
+        "container_namespace",
         "image_name_override",
         "image_repo",
         "benchmark_image_repo",
@@ -889,26 +1106,88 @@ def set_common_options(args, config_data: dict):
         "trusted_proxy_cidrs",
         "service_discovery_name",
         "namespace",
+        "disable_tracing",
+        "trace_otlp_endpoint",
+        "log_otlp_endpoint",
     ]
 
     for option in options:
         set_config_option(args, config_data, option)
 
 
+def _log_query_origin(url: str) -> tuple:
+    try:
+        parsed = urlsplit(url.strip())
+        default_port = 443 if parsed.scheme == "https" else 80
+        return parsed.scheme, parsed.hostname, parsed.port or default_port
+    except (AttributeError, ValueError):
+        raise ValueError("Invalid log_query_url") from None
+
+
+def _set_log_query_options(args: argparse.Namespace, config_data: dict) -> None:
+    # Keep each credential bound to the origin that supplied it. Explicit
+    # empty values override lower-priority settings, including BaseSettings.
+    security = ("log_query_authorization", "log_query_ca_file")
+    fields = ("log_query_url", *security)
+    settings = EnvSettingsSource(Config)
+    env = {
+        key: settings.get_field_value(Config.model_fields[key], key)[0]
+        for key in fields
+    }
+    cli = {key: getattr(args, key, None) for key in fields}
+    resolved = {}
+    credential_urls = {}
+    for source in (config_data, env, cli):
+        url = source.get("log_query_url")
+        if isinstance(url, str) and not url.strip():
+            resolved.update(dict.fromkeys(fields))
+            credential_urls.clear()
+            continue
+        if url is not None:
+            resolved["log_query_url"] = url
+        for key in security:
+            value = source.get(key)
+            if value is not None:
+                resolved[key] = None if value == "" else value
+                credential_urls[key] = resolved.get("log_query_url")
+
+    url = resolved.get("log_query_url")
+    for key, bound_url in credential_urls.items():
+        if (
+            url
+            and bound_url
+            and resolved[key]
+            and url != bound_url
+            and _log_query_origin(url) != _log_query_origin(bound_url)
+        ):
+            raise ValueError(f"Set or clear {key} when changing the Loki origin")
+    config_data.update(resolved)
+
+
 def set_server_options(args, config_data: dict):
+    _set_log_query_options(args, config_data)
+    for option in Config.model_fields:
+        if option.startswith('benchmark_archive_'):
+            set_config_option(args, config_data, option)
     options = [
         "metrics_port",
         "database_port",
         "disable_metrics",
+        "usage_ingest_port",
+        "usage_ingest_address",
+        "disable_usage_ingest",
         "database_url",
         "redis_url",
         "disable_worker",
         "enable_worker",
         "bootstrap_password",
+        "jwt_token_expire_minutes",
+        "log_stream_timeout_seconds",
         "ssl_keyfile",
         "ssl_certfile",
         "ssl_ca_certfile",
         "force_auth_localhost",
+        "scheduler_validation",
         "disable_update_check",
         "disable_openapi_docs",
         "update_check_url",
@@ -930,6 +1209,7 @@ def set_server_options(args, config_data: dict):
         "oidc_client_id",
         "oidc_client_secret",
         "oidc_redirect_uri",
+        "oidc_pkce",
         "external_auth_post_logout_redirect_key",
         "oidc_skip_userinfo",
         "oidc_use_userinfo",
@@ -960,6 +1240,7 @@ def set_server_options(args, config_data: dict):
         "builtin_grafana_port",
         "prometheus_url",
         "grafana_url",
+        "trace_query_url",
         "grafana_worker_dashboard_uid",
         "grafana_model_dashboard_uid",
     ]
@@ -977,6 +1258,7 @@ def set_worker_options(args, config_data: dict):
         "kv_transfer_ifname",
         "worker_name",
         "worker_port",
+        "worker_trace_proxy_port",
         "disable_worker_metrics",
         "worker_metrics_port",
         "service_port_range",

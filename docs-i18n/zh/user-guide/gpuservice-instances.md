@@ -227,15 +227,17 @@ GPU 服务提供查看日志、查看事件、停止/启动和删除等实例操
 
 ## ComputeMaster Worker 隧道 { #computemaster-worker-tunnel }
 
-本仓库为 GPUStack v2.3.1 的 Kubernetes GPU Service Linux 实例提供可选的 SSH 通道，默认关闭。ComputeMaster 负责用户认证、密码重置、租期、WebShell 和审计。网关连接 GPUStack 的私有 WebSocket，Worker 复用已有的 `/connect` 回连，访问指定 Pod 的 22 端口。无需宿主机 SSH 账号、Pod 公网端口或每台节点单独部署 Relay。
+本仓库为 Kubernetes GPU Service Linux 实例提供可选的 SSH 通道，默认关闭。支持从源码构建，也支持为 GPUStack v2.3.1 镜像安装离线扩展。ComputeMaster 负责用户认证、密码重置、租期、WebShell 和审计。网关连接 GPUStack 的私有 WebSocket，Worker 复用已有的 `/connect` 回连，访问指定 Pod 的 22 端口。无需宿主机 SSH 账号、Pod 公网端口或每台节点单独部署 Relay。
 
 ### 维护 fork { #maintaining-the-fork }
 
 新增功能放在独立文件中。ComputeMaster 需要改变上游方法的行为时，只把需要定制的方法复制到 `gpustack/fork/` 的子类中修改，普通请求继续调用上游实现。在接入点注释保留原导入，写明切换原因并附跟踪链接。上游自身的小缺陷可在原处最小修改，注明原因及问题单链接。
 
-服务端和 Worker 分别在 `server/app.py` 和 `worker/worker.py` 切换导入，在 `routes/routes.py` 注册私有路由。`routes/workers.py` 仅在删除 Worker 成功后按 UUID 释放隧道。离线扩展保留上游 `websocket_proxy/` 下的 `connection_manager.py`、`message_client.py` 和 `message_server.py`。如果导入位置或删除回调的接入位置缺失或重复，构建会在写入文件前停止。
+源码版在 `websocket_proxy/message_client.py` 和 `websocket_proxy/message_server.py` 引用 `gpustack/fork/connection_manager.py` 中的连接管理器，保留原生心跳、注册校验和 Worker 删除流程。替换或释放连接时，在核对连接归属后立即撤销对应的 SSH 会话。普通会话沿用原有分发和清理逻辑。私有路由在 `routes/routes.py` 注册。
 
-升级时逐项对照新版的 `MessageClient.run`、`MessageServerHandler.handle_client_connection` 和 `handle_client`，重点核对 TLS、路由归属、重连代次及释放回调。检查两个入口后重跑隧道和离线安装测试。
+仅 v2.3.1 镜像的离线扩展使用 `fork/message_client.py` 和 `fork/message_server.py`。安装脚本在 `server/app.py`、`worker/worker.py` 切换导入，在 `routes/workers.py` 增加删除成功后的释放回调，保留原版传输模块。导入或回调位置缺失、重复时，构建会在写入文件前停止。请勿在源码版上叠加此扩展。
+
+升级时检查两处连接管理器导入、重连替换、强制释放、正常断开时的路由归属，以及 Worker 的 `close_all` 清理逻辑。重新运行隧道和离线安装测试。
 
 ### 构建和部署方式 { #build-and-choose-a-deployment }
 

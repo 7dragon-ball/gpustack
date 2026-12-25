@@ -4,6 +4,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 import httpx
 import logging
+import re
 from pydantic import BaseModel
 
 
@@ -19,7 +20,9 @@ HTTP_422_UNPROCESSABLE = (
 
 
 class HTTPException(Exception):
-    def __init__(
+    # B042 also rejects keyword arguments, and callers pass the keyword-only
+    # ``log_level``. Handlers read the attributes below, not ``args``.
+    def __init__(  # noqa: B042
         self,
         status_code: int,
         reason: str,
@@ -44,6 +47,10 @@ class HTTPException(Exception):
 
 class OpenAIAPIException(HTTPException):
     pass
+
+
+class ClientFacingValidationError(ValueError):
+    """A model validation error with a message safe to return to API callers."""
 
 
 def http_exception_factory(
@@ -92,6 +99,9 @@ ConflictException = http_exception_factory(
 )
 NotFoundException = http_exception_factory(
     status.HTTP_404_NOT_FOUND, "NotFound", "Not found"
+)
+PreconditionFailedException = http_exception_factory(
+    status.HTTP_412_PRECONDITION_FAILED, "PreconditionFailed", "Precondition failed"
 )
 UnauthorizedException = http_exception_factory(
     status.HTTP_401_UNAUTHORIZED, "Unauthorized", "Unauthorized"
@@ -152,6 +162,9 @@ def raise_errors(response: httpx.Response):
 
     if response.status_code == status.HTTP_404_NOT_FOUND:
         raise NotFoundException(error.message)
+
+    if response.status_code == status.HTTP_412_PRECONDITION_FAILED:
+        raise PreconditionFailedException(error.message)
 
     if (
         response.status_code == status.HTTP_409_CONFLICT
@@ -238,6 +251,13 @@ openai_api_error_responses = {
 }
 
 
+def request_error_log_path(request: Request) -> str:
+    """Keep video task references out of application error logs."""
+    return re.sub(
+        r"(?<=/v1/videos/)(?:gpustack_|video_)[^/]+", "{video_id}", request.url.path
+    )
+
+
 def register_handlers(app: FastAPI):
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException):
@@ -248,7 +268,7 @@ def register_handlers(app: FastAPI):
                 exc.status_code,
                 exc.reason,
                 exc.message,
-                request.url.path,
+                request_error_log_path(request),
                 request.method,
             )
         return JSONResponse(
@@ -279,9 +299,19 @@ def register_handlers(app: FastAPI):
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request, exc: RequestValidationError):
-        message = f"{len(exc.errors())} validation errors:\n"
-        for err in exc.errors():
-            message += f"  {err}\n"
+        errors = exc.errors()
+        context = errors[0].get("ctx") if len(errors) == 1 else None
+        cause = context.get("error") if context else None
+        if isinstance(cause, ClientFacingValidationError):
+            message = str(cause)
+        else:
+            # Only the location and message of each error: pydantic also carries
+            # the submitted ``input``, which for fields such as passwords is a
+            # secret that must not be echoed back to a client that may log the
+            # response.
+            message = f"{len(errors)} validation errors:\n"
+            for err in errors:
+                message += f"  {err['loc']}: {err['msg']}\n"
         return JSONResponse(
             status_code=HTTP_422_UNPROCESSABLE,
             content=ErrorResponse(

@@ -23,7 +23,7 @@ In addition:
 
 - The GPUStack server is deployed as a `StatefulSet` and currently does **not** support more than one replica.
 - By default, the bundled embedded `PostgreSQL` database is used. It is recommended to specify an external database via `server.externalDatabaseURL` for production.
-- Higress plugins are served by a dedicated `gpustack/higress-plugins` Deployment installed alongside GPUStack. The Higress gateway downloads plugins from this service on restart; if the service is unavailable, gateway startup is blocked until the plugins become accessible.
+- Higress plugins are served by a dedicated Deployment installed alongside GPUStack, running on the gpustack server image by default so its plugin modules stay version-locked to the server. The Higress gateway downloads plugins from this service on restart; if the service is unavailable, gateway startup is blocked until the plugins become accessible. Every gateway replica downloads each plugin module from this service at start, all at once, so the service's resources (`higressPlugins.resources`) must carry that burst: a download the service cannot finish within the gateway agent's timeout leaves that gateway pod unready until it is restarted.
 - The bundled `higress-core` sub-chart deploys Higress as the cluster's ingress controller. If another ingress controller is already running, set `higress-core.enabled=false` and point `gateway.ingressClassname` at an existing Higress instance.
 
 ## Install k3s (optional)
@@ -49,14 +49,20 @@ The chart is published as an OCI artifact on Docker Hub at `oci://registry-1.doc
 Install the latest stable release. When `--version` is omitted, Helm resolves the newest stable chart version automatically and skips dev/pre-release builds:
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace
 ```
+
+!!! note
+
+    The release is deliberately named `gpustack-server` instead of `gpustack`: registering the server's own cluster as a worker (via **Register Cluster**) installs a worker-only Helm release whose name is fixed to `gpustack` in the same `gpustack-system` namespace. A distinct name for the server release avoids this conflict, so registering the same-namespace cluster and upgrading its workers later carry no release-name risk. An existing installation released as `gpustack` keeps working; only run `helm upgrade gpustack-server …` if you install with the name shown above.
+
+    This holds for the default `worker.enabled=false`. If you enable chart-managed workers on the server release (`worker.enabled=true`), the server release also renders objects with fixed names — the `worker-config` ConfigMap, the `worker` Service and the `registration-token` Secret — and registering the same namespace is then refused by the bootstrap pre-flight check (after the registration manifest has already replaced the `registration-token` Secret the server pod reads). With workers enabled on the server release, register the cluster into a different namespace instead.
 
 To pin a specific version, append `--version <chart-version>` (the chart version matches the GPUStack release, e.g. `2.2.0`):
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace \
   --version <chart-version>
 ```
@@ -64,7 +70,7 @@ helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
 By default, the `higress-core` sub-chart is enabled and deployed alongside GPUStack. If you already have Higress installed in your cluster, disable the bundled Higress and point GPUStack at your existing instance:
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace \
   --set higress-core.enabled=false \
   --set gateway.ingressClassname=<your-higress-ingressclass>
@@ -80,7 +86,7 @@ Alternatively, clone the repository and install from the local chart directory (
 git clone https://github.com/gpustack/gpustack.git
 cd gpustack/charts
 helm dependency update ./gpustack-chart
-helm install gpustack ./gpustack-chart \
+helm install gpustack-server ./gpustack-chart \
   --namespace gpustack-system --create-namespace
 ```
 
@@ -95,7 +101,7 @@ helm repo add higress.io https://higress.io/helm-charts
 # Install higress-core (match the version pinned by the GPUStack chart)
 helm install higress higress.io/higress-core \
   --namespace higress-system --create-namespace \
-  --version 2.1.9
+  --version 2.2.8
 ```
 
 Verify the IngressClass is available, and that its name matches `gateway.ingressClassname`:
@@ -116,17 +122,17 @@ Wait for the server pod to become ready:
 kubectl get pods -n gpustack-system -w
 ```
 
-Retrieve the initial admin password:
+Retrieve the initial admin password. The server pod is named `<release-name>-server-0` — `gpustack-server-server-0` for the default `gpustack-server` release:
 
 ```bash
-kubectl exec -it -n gpustack-system gpustack-server-0 -- \
+kubectl exec -it -n gpustack-system gpustack-server-server-0 -- \
   cat /var/lib/gpustack/initial_admin_password
 ```
 
-If you did not set `server.ingress.hostname`, obtain the GPUStack UI address from the ingress:
+If you did not set `server.ingress.hostname`, obtain the GPUStack UI address from the ingress, which carries the release name (`gpustack-server` for the default release):
 
 ```bash
-kubectl get ingress -n gpustack-system gpustack \
+kubectl get ingress -n gpustack-system gpustack-server \
   -o jsonpath="{.status.loadBalancer.ingress[0].ip}"
 ```
 
@@ -139,24 +145,26 @@ Open the address in a browser and log in with username `admin` and the password 
 Worker DaemonSets are disabled by default (`worker.enabled=false`). When enabled, the chart renders a CPU worker DaemonSet (`<release>-worker`), and one DaemonSet per GPU vendor listed in `worker.gpuVendors` (named `<release>-worker-<vendor>`).
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace \
   --set worker.enabled=true \
   --set 'worker.gpuVendors={nvidia}'
 ```
 
-Supported `worker.gpuVendors` values: `nvidia`, `mthreads`, `amd`, `ascend`, `hygon`, `metax`, `iluvatar`, `cambricon`, `thead`.
+Supported `worker.gpuVendors` values: `nvidia`, `mthreads`, `amd`, `ascend`, `hygon`, `metax`, `iluvatar`, `cambricon`, `denglin`, `thead`, `intel`. Any other name (for example a typo) makes the render fail and lists the supported values.
 
 !!! note
 
     Each GPU DaemonSet receives an automatic PCI-presence `nodeSelector` label (e.g. `feature.node.kubernetes.io/pci-10de.present: "true"` for NVIDIA), advertised by Node Feature Discovery. **NFD must be installed** in the cluster, otherwise no nodes carry the required labels and all worker pods stay `Pending`.
+
+    The `intel` vendor is the exception: Intel's PCI vendor ID (`8086`) is shared with NICs and integrated GPUs, so the chart installs an NFD `NodeFeatureRule` that publishes `feature.node.kubernetes.io/pci-03_8086.present` for Intel display-class (`03xx`) devices, and selects on it together with `feature.gpustack.ai/acceleratable=true`. This requires the NFD `NodeFeatureRule` CRD. To use your own labels instead (this also skips the bundled rule), set `worker.intel.nodeSelector`, e.g. `--set-string 'worker.intel.nodeSelector.intel\.feature\.node\.kubernetes\.io/gpu=true'`. Nodes that only carry an integrated GPU are marked `acceleratable=false` by the operator and run the CPU worker instead; however, a workstation node with an Intel integrated GPU alongside another vendor's discrete GPU (for example NVIDIA) is `acceleratable=true` via the other vendor, so it matches both vendor DaemonSets when multiple vendors are enabled (e.g. `worker.gpuVendors={nvidia,intel}`) and races under the hostname anti-affinity — set `worker.intel.nodeSelector` to pin Intel workers to discrete Intel GPU nodes. Model Pods get their Intel cards through `worker.intel.injectionPolicy` (empty by default, letting the runtime use `Auto`: KDP when the operator manages Intel cards, falling back to `Env` otherwise); see the [Intel GPU requirements](requirements.md#intel-gpu).
 
 Whenever at least one GPU vendor is listed (i.e. `worker.gpuVendors` is non-empty), every worker pod additionally gets a required `podAntiAffinity` (topologyKey=hostname) so two workers cannot share a node — this protects the `hostNetwork: true` ports from collision.
 
 The CPU worker DaemonSet covers the nodes no GPU vendor claims, through the `nodeSelector` `feature.gpustack.ai/acceleratable: "false"`. Set `worker.cpuEnabled=false` to leave those nodes alone — typically when the control plane shares the cluster with the GPU nodes and must not gain workers:
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace \
   --set worker.enabled=true \
   --set worker.cpuEnabled=false \
@@ -172,7 +180,7 @@ Alternatively, add GPU clusters and worker nodes through the UI on the **Cluster
 By default GPUStack uses the embedded PostgreSQL database. To use an external PostgreSQL or MySQL database, set `server.externalDatabaseURL`:
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace \
   --set server.externalDatabaseURL="postgresql://user:password@host:port/dbname"
 ```
@@ -198,27 +206,114 @@ server:
 ```
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace \
   -f values.yaml
 ```
 
+### Sizing the Higress Gateway
+
+The Higress gateway (Envoy) carries all client inference traffic. Its memory footprint grows with route/configuration churn and the number of concurrent connections, and LLM workloads hold connections open for long streaming responses — so memory keeps climbing under sustained load. The bundled `higress-core` sub-chart defaults to `2` CPU / `2Gi` for both requests and limits, which is not enough for sustained operation; the GPUStack chart therefore raises the gateway **limits** to `4` CPU / `4096Mi` (requests keep the sub-chart defaults of `2` CPU / `2048Mi`).
+
+!!! warning
+
+    An OOMKilled gateway is not just an inference interruption. Every in-flight request through the gateway is dropped, and — if workers reach the server through the gateway address — every worker connection drops with it, triggering a cluster-wide reconnect that can take model services offline. See [Connecting Workers Directly to the Server](#connecting-workers-directly-to-the-server) below.
+
+Tuning rules:
+
+- **Watch memory before it hits the limit.** The bundled Prometheus scrapes the gateway's Envoy stats, so alert on `envoy_server_memory_allocated` and `envoy_server_memory_heap_size` (see `gateway.namespace` when Higress runs in another namespace). `container_memory_working_set_bytes` is a kubelet/cAdvisor metric and is only available from a cluster-level Prometheus. If memory trends toward the limit during normal operation, raise `higress-core.gateway.resources.limits.memory` — do not wait for the first OOMKill.
+- **Keep at least 2 replicas for availability.** The gateway Deployment defaults to `2` replicas (`higress-core.gateway.replicas`), so a rolling restart or a single pod failure does not take down all traffic. Replicas do not lower memory per pod for configuration and connection load — every replica holds the full route set — but they do split request traffic, so fewer large requests are in flight on each pod. Note that `higress-core.gateway.service.externalTrafficPolicy` is `Local`: with a LoadBalancer/NodePort service, the external LB must health-check `healthCheckNodePort`, or nodes without a gateway pod drop traffic.
+- **The memory limit is the lever against OOM.** The sub-chart ships a CPU-utilization HPA. It smooths request load; it does **not** protect against OOM, because gateway memory grows with connection count and request size rather than CPU. Always size memory limits with headroom even when autoscaling is on.
+- **The HPA overrides `replicas`.** With `higress-core.gateway.autoscaling.enabled=true` the Deployment no longer takes `replicas`, and the sub-chart's `autoscaling.minReplicas` defaults to `1`, so enabling the HPA alone lets the gateway scale down to one pod. Set `autoscaling.minReplicas` to at least `2` whenever the HPA is on.
+
+```yaml
+# values.yaml
+higress-core:
+  gateway:
+    replicas: 2
+    resources:
+      requests:
+        cpu: 2000m
+        memory: 4096Mi
+      limits:
+        cpu: 4000m
+        memory: 8192Mi   # raise further if memory keeps climbing
+    autoscaling:
+      enabled: true
+      minReplicas: 2    # the HPA ignores `replicas`; keep this >= 2
+      maxReplicas: 5
+      targetCPUUtilizationPercentage: 80
+```
+
+#### Sizing for Image Requests
+
+Route and connection load is the steady part of the footprint; what makes it spike is request size. The gateway plugins that inspect or rewrite the request each buffer the whole request body, so memory scales with the request bytes in flight — concurrency multiplied by body size. Requests carrying base64-encoded images are the common way to get there: each image costs 1.33× its file size inside the JSON.
+
+The figures below come from one gateway pod (2 CPU / 4Gi) with the default GPUStack plugin chain, a mock upstream and 60 seconds of streaming load per case, each case started from a fresh pod. They are an order-of-magnitude reference, not a sizing formula:
+
+| Images | Request body | Concurrency | In flight | Memory above idle |
+|---|---|---|---|---|
+| 1 | 1.3 MB | 64 | 85 MB | about 0.1 GiB |
+| 8 | 10.7 MB | 4 | 43 MB | about 0.2 GiB |
+| 32 | 42.7 MB | 4 | 171 MB | about 1.8 GiB |
+| 32 | 42.7 MB | 16 | 683 MB | **OOMKilled** |
+
+Cost per request grows faster than the body itself, and the memory is not returned promptly once the load ends, so budget on bytes in flight rather than on request count. For a 4Gi pod keep request bodies in flight below roughly 200 MB, or raise `higress-core.gateway.resources.limits.memory` (8Gi is a reasonable starting point for multi-image traffic); additional replicas help here as well, since they split the requests.
+
+For further Higress customization, refer to the [Higress Helm documentation](https://higress.cn/en/docs/latest/ops/deploy-by-helm).
+
+### Connecting Workers Directly to the Server
+
+Workers talk to the server for registration, heartbeats, and model/instance watches (and, in `tunnel` proxy mode, a persistent WebSocket). This control traffic is separate from client inference traffic and **should not pass through the Higress gateway** — otherwise a gateway restart or OOMKill also severs every worker connection at once.
+
+The chart wires this correctly for chart-managed workers: with `worker.enabled=true` and no `worker.serverURL`, workers register against the server's in-cluster Service (`http://<release>-server.<namespace>.svc:<server.apiPort>`), bypassing the gateway entirely. When you set the address yourself, prefer the ClusterIP Service (`<release>-server-cluster-ip`) over that headless one: the headless name resolves to pod IPs that can go stale when the server fails over.
+
+The path to check is a cluster registered through **Register Cluster** (or any worker started with `--server-url`). The registration manifest takes its `worker.serverURL` from the server, which resolves the cluster's own **Server URL** first, then `server_external_url`, then the request host — so unless the cluster has an override, it is the server's *external* URL. On a Helm deployment that is usually the ingress address, i.e. the Higress gateway. In that layout, a gateway OOM has a blast radius beyond dropped requests:
+
+- All workers lose their server connections at once. In `tunnel` mode every in-flight inference stream relayed over the tunnels is cut, and the tunnel client reconnects with exponential backoff (1s up to 60s, with jitter). In `direct`/`worker` modes there is no tunnel, but the model and instance watches are long-lived HTTP streams that are cut as well and re-established with a mass reconnect and re-list; heartbeats are periodic calls that simply fail and retry on their next interval.
+- If the outage outlasts the heartbeat grace period (`GPUSTACK_WORKER_HEARTBEAT_GRACE_PERIOD`, default 150s), workers are marked offline and their model routes are withdrawn — model services become unavailable even though the inference processes are still running.
+
+To decouple the control path from the gateway, point workers at an address that reaches the server directly:
+
+- **Register Cluster clusters:** set the cluster's **Server URL** to a direct address — the in-cluster Service when the workers run in the server's cluster, otherwise a dedicated NodePort/LoadBalancer on the server Service — then fetch and re-apply the registration manifest. Do this on the cluster, not with `helm upgrade --set worker.serverURL=…`: the bootstrap Job re-installs the worker release from the server-rendered values the next time the manifest is applied, and the gateway URL comes back. Do not add a second worker-only release next to the manifest-managed one either; that gives duplicate worker DaemonSets (whose pods stay Pending under the `hostNetwork` port anti-affinity) and a second operator.
+- **Workers outside Kubernetes:** start them with `--server-url` pointing at the direct address.
+- **Workers installed by Helm without a registration manifest:** a worker-only release in the server's cluster. It lives in the same namespace as the server release, so it must not render the Secrets that release already owns: set `imagePullSecret.create: false` and point `registrationTokenSecretName` at the server's `registration-token` Secret (`worker.enabled` defaults to `false` while `server` and `higress-core` default to enabled, so all three must be stated as well):
+
+```yaml
+# values.yaml for a worker-only release in the server's cluster
+server:
+  enabled: false
+higress-core:
+  enabled: false
+imagePullSecret:
+  create: false
+registrationTokenSecretName: registration-token
+worker:
+  enabled: true
+  serverURL: http://gpustack-server-server-cluster-ip.gpustack-system.svc:30080
+```
+
+The gateway then carries only client inference traffic, and a gateway restart no longer touches worker registration, heartbeats or watches. See [Worker Connection Modes](../user-guide/cluster-management.md#worker-connection-modes) for the proxy modes themselves.
+
 ### Pulling Images From a Private Registry
 
-To pull all images (GPUStack server/worker, higress-plugins, and the bundled higress-core gateway/controller/pilot) from a mirrored private registry, override `global.hub`. This relies on Helm's global-values propagation, so a single setting covers every image:
+To pull the GPUStack server/worker, higress-plugins, and bundled higress-core gateway/controller/pilot images from a mirrored private registry, override `global.hub`:
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace \
   --set global.hub=myregistry.example.com
 ```
 
 `global.hub` is also passed to the server as `GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY`, ensuring inference engine images (e.g. vLLM, llama.cpp) are pulled from the same registry.
 
-To supply pull credentials, the chart can create a `docker-registry` Secret named `gpustack-image-pull-secret` and wire it into all pods:
+If you enable Promtail or the Higress built-in Plugin Server, configure their
+[private image repositories separately](./air-gapped.md#optional-higress-images-for-helm).
+
+To supply pull credentials for the GPUStack workloads, the chart can create a `docker-registry` Secret named `gpustack-image-pull-secret`:
 
 ```bash
-helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
+helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
   --namespace gpustack-system --create-namespace \
   --set imagePullSecret.credentials.registry=registry.example.com \
   --set imagePullSecret.credentials.username=myuser \
@@ -263,6 +358,11 @@ The most commonly used parameters are listed below. For the complete and authori
 | `server.nodeSelector`                  | `{}`                     | Server pod nodeSelector; replaces `global.nodeSelector` when non-empty.    |
 | `gateway.ingressClassname`             | `higress`                | Higress IngressClass name; enables in-cluster gateway mode when found.     |
 | `higress-core.enabled`                 | `true`                   | Deploy the bundled Higress gateway; disable if already installed.          |
+| `higress-core.gateway.replicas`        | `2`                      | Higress gateway replica count; keep >= 2 for availability.                 |
+| `higress-core.gateway.resources`       | limits `4` CPU / `4096Mi` | Gateway resources; limits raised over the sub-chart defaults. See [Sizing the Higress Gateway](#sizing-the-higress-gateway). |
+| `higress-core.gateway.autoscaling.enabled` | `false`              | CPU-based HPA for the gateway; does not prevent OOM — size memory limits regardless. |
+| `higress-core.gateway.autoscaling.minReplicas` | `1`                      | Minimum replicas while the HPA is on. The HPA overrides `replicas`; keep this >= 2. |
+| `worker.serverURL`                     | `""`                     | Server address workers register with; empty uses the in-cluster server Service. Avoid routing it through the gateway. |
 | `worker.enabled`                       | `false`                  | Render worker DaemonSets.                                                 |
 | `worker.gpuVendors`                    | `[nvidia]`               | GPU vendors; one DaemonSet per vendor plus the CPU DaemonSet.              |
 | `worker.cpuEnabled`                    | `true`                   | Render the CPU worker DaemonSet; `false` requires a GPU vendor.            |
@@ -296,8 +396,8 @@ The release deploys more than the server: the `gpustack-operator` sub-chart brin
 2. Stop the operator's own controllers, but leave the release installed so the Kueue controllers keep running — they are what finalize the deletions in the next step. As long as `gpustack-operator-worker` and the `gpustack-operator-device-manager-*` DaemonSets run, they recreate the `LocalQueue`s, `ClusterQueue`s and the `gpustack-node-devices` AdmissionCheck as soon as you delete them, so the counts never reach zero:
 
     ```bash
-    kubectl -n gpustack-system scale deploy/gpustack-operator-worker --replicas=0
-    kubectl -n gpustack-system get ds -l app.kubernetes.io/name=gpustack-operator-device-manager -o name | xargs -I {} \
+    kubectl -n gpustack-system scale deploy -l app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=operator --replicas=0
+    kubectl -n gpustack-system get ds -l app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=device-manager -o name | xargs -I {} \
       kubectl -n gpustack-system patch {} -p '{"spec":{"template":{"spec":{"nodeSelector":{"gpustack.ai/uninstall-pause":"true"}}}}}'
     ```
 
@@ -310,10 +410,11 @@ The release deploys more than the server: the `gpustack-operator` sub-chart brin
     kubectl delete resourceflavors.kueue.x-k8s.io --all
     ```
 
-4. Uninstall the release. Do not pass `--wait`: the Node Feature Discovery post-delete prune hook blocks the deletion wait for longer than its `--timeout`, and killing Helm to escape it leaves the prune RBAC behind ownerless (step 5 removes those by hand — and run step 5 even without `--wait`):
+4. Uninstall **every** GPUStack release in the namespace. With the layout this page recommends — the server installed as `gpustack-server` with the default `worker.enabled=false`, and the same cluster registered through **Register Cluster**, which installs a worker-only release named `gpustack` into `gpustack-system` — the operator, Kueue and Node Feature Discovery all belong to the worker release, not the server release, so uninstalling the server release alone leaves the worker release and its controllers running. Check `helm list -n gpustack-system` and uninstall each GPUStack release it shows. If you registered the cluster into a different namespace (for example with `worker.enabled=true` on the server release, see the note above), repeat this uninstall in that namespace as well — its worker-only release carries its own operator, Kueue and Node Feature Discovery. Do not pass `--wait`: the Node Feature Discovery post-delete prune hook blocks the deletion wait for longer than its `--timeout`, and killing Helm to escape it leaves the prune RBAC behind ownerless (step 5 removes those by hand — and run step 5 even without `--wait`):
 
     ```bash
-    helm uninstall gpustack -n gpustack-system
+    helm list -n gpustack-system -q | grep -E '^gpustack(-server)?$' \
+      | xargs -r -n 1 helm uninstall -n gpustack-system
     ```
 
 5. Remove what `helm uninstall` does not. Helm never deletes CRDs, and the operator registers admission webhooks and APIServices that no release owns — both fail closed against the now-gone operator Service, and the webhooks reject the finalizer strip below until they are deleted:
@@ -339,7 +440,7 @@ The release deploys more than the server: the `gpustack-operator` sub-chart brin
 
     ```bash
     kubectl get crd -o json | jq -r '.items[]
-      | select(((.metadata.annotations // {})["meta.helm.sh/release-name"] // "") == "gpustack")
+      | select(((.metadata.annotations // {})["meta.helm.sh/release-name"] // "") | test("^gpustack(-server)?$"))
       | .metadata.name'
     ```
 
@@ -355,9 +456,10 @@ The release deploys more than the server: the `gpustack-operator` sub-chart brin
 
     The cluster provider's own CRDs are never GPUStack's to delete — `*.k3s.cattle.io` and `helm.cattle.io` on a k3s cluster, for instance, belong to the cluster.
 
-7. *(Optional)* Delete the namespace, which takes the Higress objects, the bootstrap ConfigMap, ServiceAccount and the registration token Secret with it. Know what goes with it: the namespace holds the server's PVC (`gpustack-data-dir-gpustack-server-0`, `<volumeClaimTemplate>-<statefulset>-<ordinal>`), which carries the server's persisted data — the embedded PostgreSQL database with its users, models and clusters. On a `Delete` reclaim policy (the `local-path` default) the underlying volume is deleted as well. Keep the namespace if you want the data for a reinstall; otherwise delete the namespace (and the PVC first, if the reclaim policy does not already remove it):
+7. *(Optional)* Delete the namespace, which takes the Higress objects, the bootstrap ConfigMap, ServiceAccount and the registration token Secret with it. Know what goes with it: the namespace holds the server's PVC (`gpustack-data-dir-<release-name>-server-0`, e.g. `gpustack-data-dir-gpustack-server-server-0` for the default `gpustack-server` release), which carries the server's persisted data — the embedded PostgreSQL database with its users, models and clusters. On a `Delete` reclaim policy (the `local-path` default) the underlying volume is deleted as well. Keep the namespace if you want the data for a reinstall; otherwise delete the namespace (and the PVC first, if the reclaim policy does not already remove it):
 
     ```bash
-    kubectl delete pvc gpustack-data-dir-gpustack-server-0 -n gpustack-system
+    kubectl get pvc -n gpustack-system -o name | grep -E '^persistentvolumeclaim/gpustack-data-dir-.*-server-0$' \
+      | xargs -r -n 1 kubectl delete -n gpustack-system
     kubectl delete namespace gpustack-system
     ```

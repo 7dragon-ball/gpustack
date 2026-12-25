@@ -1,8 +1,11 @@
 import shutil
+import subprocess
 import pytest
 
 from gpustack.utils.command import (
     REDACTED,
+    backend_version_in_range,
+    build_pypi_packages_install_script,
     is_command_available,
     drop_empty_flag_values,
     extract_flag_arguments,
@@ -20,8 +23,11 @@ from gpustack.utils.command import (
     parse_bool_flag_value,
     resolve_executor_backend,
     rewrite_value_bool_flags,
+    sglang_low_priority_values_first,
     safe_split,
     sanitize_args,
+    run_command_trust_remote_code,
+    trust_remote_code_enabled,
 )
 
 
@@ -600,6 +606,9 @@ class TestSanitizeArgs:
         # present below the release that dropped it and absent from there on.
         ("custom version below the cut", None, "0.17.0-custom", None, "ray"),
         ("custom version at the cut", None, "0.18.0-custom", None, "mp"),
+        ("custom prerelease below the cut", None, "0.17.0rc1-custom", None, "ray"),
+        ("custom prerelease at the cut", None, "0.18.0rc1-custom", None, "mp"),
+        ("custom prerelease above the cut", None, "0.19.0rc1-custom", None, "mp"),
         # A pinned image may not bundle Ray, regardless of any version label.
         ("pinned image", None, None, "vllm/vllm-openai:nightly", "mp"),
         (
@@ -813,6 +822,7 @@ def test_find_bool_parameter_can_use_the_last_alias(parameters, expected):
     assert find_bool_parameter(parameters, ['foo', 'bar'], last_wins=True) == expected
 
 
+@pytest.mark.parametrize('alias_type', [list, tuple])
 @pytest.mark.parametrize('tokenized', [False, True])
 @pytest.mark.parametrize(
     'parameters,expected',
@@ -826,15 +836,201 @@ def test_find_bool_parameter_can_use_the_last_alias(parameters, expected):
     ],
 )
 def test_find_bool_parameter_resolves_explicit_negative_aliases(
-    parameters, expected, tokenized
+    parameters, expected, tokenized, alias_type
 ):
     assert (
         find_bool_parameter(
             parameters if tokenized else [' '.join(parameters)],
-            ['foo', 'bar'],
-            negative_param_names=['no-foo'],
+            alias_type(('foo', 'bar')),
+            negative_param_names=alias_type(('no-foo',)),
             last_wins=True,
             tokenized=tokenized,
         )
         is expected
     )
+
+
+@pytest.mark.parametrize(
+    'version,expected',
+    [
+        ('0.18.0', True),
+        ('0.18.0-CUSTOM', True),
+        ('0.18.0+cu128-custom', True),
+        ('0.18.0+vendor-cu128-custom', True),
+        ('0.18.0rc1-custom', False),
+        ('0.18.0-vendor-custom', False),
+        ('nightly-custom', False),
+        (None, False),
+    ],
+)
+def test_backend_version_in_range_checks_suffix_normalized_engine_version(
+    version, expected
+):
+    assert backend_version_in_range(version, '>=0.18.0') is expected
+
+
+def test_independent_image_with_unknown_version_defaults_to_mp():
+    version = "0.1-nightly-custom"
+    image = "vendor/vllm:nightly"
+    assert resolve_executor_backend(None, version, image) == "mp"
+    assert (
+        resolve_executor_backend(["--distributed-executor-backend=ray"], version, image)
+        == "ray"
+    )
+
+
+@pytest.mark.parametrize("fail_fast", [False, True])
+def test_build_pypi_packages_install_script(fail_fast):
+    script = build_pypi_packages_install_script(fail_fast=fail_fast)
+    assert 'if [ -n "${PYPI_PACKAGES_INSTALL:-}" ]; then' in script
+    assert 'echo "Installing additional PyPI packages..."' in script
+    assert (
+        'echo "Installing additional PyPi packages: ${PYPI_PACKAGES_INSTALL}"'
+        not in script
+    )
+    for line in script.splitlines():
+        if line.strip().startswith("echo "):
+            assert "${PYPI_PACKAGES_INSTALL}" not in line
+    assert 'export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-500}"' in script
+    assert 'export UV_NO_CACHE="${UV_NO_CACHE:-1}"' in script
+    assert 'export PIP_TIMEOUT="${PIP_TIMEOUT:-500}"' in script
+    assert 'export PIP_NO_CACHE_DIR="${PIP_NO_CACHE_DIR:-1}"' in script
+    assert (
+        "set -f\n        uv pip install --system ${PYPI_PACKAGES_INSTALL}\n        set +f"
+        in script
+    )
+    assert "uv pip tree --system || true" in script
+    assert (
+        "set -f\n        pip install ${PYPI_PACKAGES_INSTALL}\n        set +f" in script
+    )
+    assert "pip freeze || true" in script
+    assert (
+        'echo "Warning: neither uv nor pip found; cannot install PYPI_PACKAGES_INSTALL" >&2'
+        in script
+    )
+    if fail_fast:
+        assert "        exit 1\n" in script
+    else:
+        assert "exit 1" not in script
+    assert "unset PYPI_PACKAGES_INSTALL" in script
+    assert script.endswith("fi\n")
+
+    sh = shutil.which("sh")
+    if sh:
+        subprocess.run([sh, "-n"], input=script, text=True, check=True)
+
+
+def test_build_pypi_packages_install_script_preserves_caller_overrides_and_disables_globbing(
+    tmp_path,
+):
+    sh = shutil.which("sh")
+    if not sh:
+        pytest.skip("sh not available")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    # Files that would match `pkg[a]` or `*` if pathname expansion were enabled.
+    (work_dir / "pkga").write_text("")
+    (work_dir / "stray.txt").write_text("")
+
+    record_file = tmp_path / "uv_record.txt"
+    uv_stub = bin_dir / "uv"
+    uv_stub.write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1" = "pip" ] && [ "$2" = "install" ]; then\n'
+        f'    printf "TIMEOUT=%s\\nNOCACHE=%s\\nARGS=%s\\n" '
+        f'"$UV_HTTP_TIMEOUT" "$UV_NO_CACHE" "$*" > "{record_file}"\n'
+        "fi\n"
+    )
+    uv_stub.chmod(0o755)
+
+    script = "#!/bin/sh\nset -e\n" + build_pypi_packages_install_script(fail_fast=True)
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "PYPI_PACKAGES_INSTALL": "pkg[a] *",
+        "UV_HTTP_TIMEOUT": "600",
+        "UV_NO_CACHE": "0",
+    }
+    subprocess.run([sh, "-c", script], cwd=work_dir, env=env, check=True)
+
+    recorded = record_file.read_text()
+    assert "TIMEOUT=600\n" in recorded
+    assert "NOCACHE=0\n" in recorded
+    assert "ARGS=pip install --system pkg[a] *\n" in recorded
+
+
+# SGLang's two priority flags are read alike: from the deployment's own
+# parameters, and from the command it seeds only where those do not name the
+# flag, the last value within a source winning.
+@pytest.mark.parametrize(
+    "read, flag",
+    [
+        (sglang_low_priority_values_first, "schedule-low-priority-values-first"),
+    ],
+)
+@pytest.mark.parametrize(
+    "parameters, run_command, expected",
+    [
+        # Neither source names the flag.
+        ([], None, False),
+        (None, "engine --serve", False),
+        # A bare flag, in either spelling, or one set to a true value.
+        (["--flag"], None, True),
+        (["--flag_underscores"], None, True),
+        (["--flag=true"], None, True),
+        # One set to a false value turns it off; the last value wins.
+        (["--flag", "false"], None, False),
+        (["--flag=0"], None, False),
+        (["--flag=false", "--flag"], None, True),
+        (["--flag", "--flag=false"], None, False),
+        # Read from the seeded command only where the parameters do not name it.
+        ([], "engine --flag", True),
+        ([], "engine --flag=false", False),
+        # The parameters are passed after that command, so theirs is the value.
+        (["--flag", "false"], "engine --flag", False),
+        (["--flag"], "engine --flag=false", True),
+    ],
+)
+def test_an_sglang_priority_flag_is_read_from_the_parameters_then_the_command(
+    read, flag, parameters, run_command, expected
+):
+    def spelled(value):
+        if value is None:
+            return None
+        return value.replace("flag_underscores", flag.replace("-", "_")).replace(
+            "flag", flag
+        )
+
+    run_command = spelled(run_command)
+    argv = run_command.split() if run_command else None
+
+    assert read([spelled(p) for p in parameters or []], argv) is expected
+
+
+@pytest.mark.parametrize(
+    "arguments,expected",
+    [
+        ("--trust-remote-code /weights/custom-model", True),
+        ("--trust_remote_code './weights/custom model'", True),
+        ("--trust-remote-code Qwen/Qwen3-8B", True),
+        ("--trust-remote-code {{model_path}}", True),
+        ("--trust-remote-code {{model_name}}", True),
+        ("--trust-remote-code -- Qwen/Qwen3-8B", True),
+        ("--trust-remote-code=/weights/custom-model", False),
+        ("--trust-remote-code=Qwen/Qwen3-8B", False),
+        ("--trust-remote-code false /weights/custom-model", False),
+        ("--trust-remote-code /weights/model --no-trust-remote-code", False),
+        ("--trust_remote_code Qwen/Qwen3-8B --no_trust_remote_code", False),
+        ("--trust-remote-code ••••••", False),
+        ("--trust-remote-code [redacted]", False),
+        ("--trust-remote-code /weights/••••••", False),
+        ("--trust-remote-code Qwen/••••••", False),
+        ("--trust-remote-code {{opaque_setting}}", False),
+        ("--trust-remote-code unknown", False),
+    ],
+)
+def test_trust_switch_before_positional_model(arguments, expected):
+    assert run_command_trust_remote_code(f"python serve.py {arguments}") is expected
+    assert trust_remote_code_enabled([arguments]) is expected

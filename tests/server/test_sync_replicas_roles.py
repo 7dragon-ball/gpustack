@@ -25,11 +25,13 @@ import pytest
 
 from gpustack.schemas.models import (
     BackendEnum,
+    DisaggregationSpec,
     DistributedServers,
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
     ModelStateEnum,
+    PDRevisionState,
     RoleSpec,
     SourceEnum,
 )
@@ -113,6 +115,7 @@ class _Recorder:
 
     def __init__(self):
         self.created = []
+        self.created_batches = []
         self.deleted = []
 
     def __call__(self, session):
@@ -124,6 +127,7 @@ class _Recorder:
 
     async def _batch_create(self, instances):
         self.created.extend(instances)
+        self.created_batches.append(instances)
         return instances
 
     async def _create(self, instance):
@@ -189,7 +193,9 @@ async def test_managed_restart_keeps_stopped_roles_until_the_whole_group_stops(s
     assert 0 < result.due <= 30
 
 
-async def _run(model, instances, instance_type_snapshot=None, worker_ips=None):
+async def _run(
+    model, instances, instance_type_snapshot=None, worker_ips=None, *, saved_plan=False
+):
     recorder = _Recorder()
     if worker_ips is None:
         worker_ips = {1: "10.0.0.1"}
@@ -253,7 +259,11 @@ async def _run(model, instances, instance_type_snapshot=None, worker_ips=None):
         for stamped in instances:
             if stamped.spec_digest == CURRENT:
                 stamped.spec_digest = current
-        recorder.due = await sync_replicas(_pass(), model)
+        session = _pass()
+        session.exec = AsyncMock(
+            return_value=SimpleNamespace(all=lambda: [(2, 2)] if saved_plan else [])
+        )
+        recorder.due = await sync_replicas(session, model)
     return recorder
 
 
@@ -265,6 +275,22 @@ def _by_role(created):
 
 
 # --- the role-less baseline ------------------------------------------------ #
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "roles", [None, [RoleSpec(name="prefill"), RoleSpec(name="decode")]]
+)
+async def test_long_model_names_produce_bounded_instance_names(roles):
+    model = _model(roles=roles)
+    model.name = "m" * 100
+    recorder = await _run(model, [])
+    assert len(recorder.created) == (2 if roles else 1)
+    for instance in recorder.created:
+        assert len(instance.name) <= 59
+        assert instance.model_name == model.name
+        if instance.role:
+            assert f"-{instance.role}-" in instance.name
 
 
 @pytest.mark.asyncio
@@ -360,6 +386,97 @@ async def test_a_group_fans_out_to_the_sum_of_its_gpu_roles():
 
     assert _by_role(recorder.created) == {"prefill": 1, "decode": 1}
     assert not recorder.deleted
+
+
+@pytest.mark.asyncio
+async def test_conductor_readiness_precedes_atomic_gpu_group_formation():
+    roles = _pd_roles(prefill=4, decode=4)
+    for role in roles[:2]:
+        role.dependencies = ["kv-conductor"]
+    roles.append(RoleSpec(name="kv-conductor", dependencies=[]))
+    model = _model(roles=roles)
+
+    initial = await _run(model, [])
+    assert [_by_role(batch) for batch in initial.created_batches] == [
+        {"kv-conductor": 1}
+    ]
+    companion = initial.created[0]
+    conductor = _instance(
+        1,
+        role="kv-conductor",
+        group_id=companion.group_id,
+        spec_digest=companion.spec_digest,
+        state=ModelInstanceStateEnum.STARTING,
+    )
+
+    starting = await _run(model, [conductor])
+    assert starting.created_batches == []
+
+    conductor.state = ModelInstanceStateEnum.RUNNING
+    ready = await _run(model, [conductor])
+    assert [_by_role(batch) for batch in ready.created_batches] == [
+        {"prefill": 4, "decode": 4}
+    ]
+    assert {member.group_id for member in ready.created} == {conductor.group_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surviving_prefill", [False, True])
+async def test_unbound_v23_group_forms_and_replaces_seamlessly(surviving_prefill):
+    model = _model(
+        roles=_pd_roles(),
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+        pd_revision_state=None,
+    )
+    members = (
+        [_instance(1, role="prefill", group_id="1-before-upgrade", spec_digest=CURRENT)]
+        if surviving_prefill
+        else []
+    )
+    recorder = await _run(model, members)
+
+    assert _by_role(recorder.created) == (
+        {"decode": 1} if surviving_prefill else {"prefill": 1, "decode": 1}
+    )
+    assert not recorder.deleted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "saved_plan,replicas,expected_drains,expected_deletes",
+    [
+        (True, 1, 0, 0),
+        (False, 1, 1, 0),
+        (True, 0, 0, 4),
+    ],
+)
+async def test_unbound_group_keeps_members_while_saved_plan_is_pending(
+    saved_plan, replicas, expected_drains, expected_deletes
+):
+    model = _model(
+        replicas=replicas,
+        roles=_pd_roles(prefill=1),
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+        pd_revision_state=PDRevisionState() if saved_plan else None,
+    )
+    group = "1-before-upgrade"
+    prefills = [_instance(i, "prefill", group, "old-spec") for i in (1, 2)]
+    members = [
+        *prefills,
+        _instance(3, "decode", group, "old-spec"),
+        _instance(4, "router", group, "old-spec"),
+    ]
+    with patch(
+        "gpustack.server.controllers.find_scale_down_candidates",
+        AsyncMock(return_value=[SimpleNamespace(model_instance=p) for p in prefills]),
+    ):
+        recorder = await _run(model, members, saved_plan=saved_plan)
+
+    assert (
+        len([member for member in members if member.draining_since]) == expected_drains
+    )
+    assert len(recorder.deleted) == expected_deletes
+    assert not recorder.created
 
 
 @pytest.mark.asyncio
@@ -701,6 +818,34 @@ async def test_a_description_change_does_not_change_the_digest():
         )
 
     assert plain == described
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("backend", "SGLang"),
+        ("backend_version", "0.30.0"),
+        ("image_name", "unused:image"),
+        ("run_command", "unused-command"),
+    ],
+)
+@pytest.mark.parametrize("inherited_role", [None, "prefill", "decode", "router"])
+async def test_backend_defaults_only_change_generation_when_inherited(
+    field, value, inherited_role
+):
+    model = _model(
+        backend="vLLM",
+        backend_version="0.29.0",
+        roles=[
+            RoleSpec(name=name, backend=None if name == inherited_role else "vLLM")
+            for name in ("prefill", "decode", "router")
+        ],
+    )
+    before = await model_spec_digest(_pass(), model)
+    setattr(model, field, value)
+    after = await model_spec_digest(_pass(), model)
+    assert (before != after) is (inherited_role is not None)
 
 
 @pytest.mark.asyncio
@@ -1161,12 +1306,98 @@ async def _static_group(mode="vllm-mooncake", prefill=1):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    'mode,command,encoder_is_startup_peer',
+    [
+        ('sglang-nixl', None, False),
+        ('vllm-nixl', None, True),
+        ('sglang-nixl', "router --encoders {{encoder_urls | join(',')}}", True),
+        (
+            'sglang-nixl',
+            "router --prefills {{prefill_urls | join(',')}} "
+            "--decodes {{decode_urls | join(',')}}",
+            False,
+        ),
+        (
+            'vllm-nixl',
+            'router {% for peer in prefill %} --prefill {{peer.url}} {% endfor %}',
+            False,
+        ),
+        (
+            'vllm-nixl',
+            'router {% for peer in encoder %} --encoder {{peer.url}} {% endfor %}',
+            True,
+        ),
+    ],
+)
+async def test_static_epd_router_tracks_only_encoder_peers_used_at_startup(
+    mode, command, encoder_is_startup_peer
+):
+    from gpustack.server import controllers
+    from gpustack.server.pd import membership as pd_membership
+    from gpustack.server.pd.mode_catalog import load_pd_mode_catalog
+    from gpustack.utils.pd_router_membership import router_peer_snapshot
+
+    model, members = await _static_group(mode)
+    model.disaggregation.topology = 'epd'
+    recipe = next(
+        r for r in load_pd_mode_catalog().recipes[mode] if r.topology == 'epd'
+    )
+    model._frozen_pd_mode = recipe.mode_spec
+    model.roles.insert(0, RoleSpec(name='encoder', replicas=1))
+    router = members[-1]
+    if mode.startswith('sglang-'):
+        model.roles[-1].backend_parameters = ['--prefill=http://10.0.0.1:8001']
+    model.roles[-1].run_command = command
+    encoder = _instance(4, 'encoder', 'g', CURRENT)
+    encoder.worker_id, encoder.port = 1, 8004
+    members.insert(0, encoder)
+    router.router_peer_snapshot = router_peer_snapshot(members, 'g', {1: '10.0.0.1'})
+    assert any(peer['role'] == 'encoder' for peer in router.router_peer_snapshot)
+    encoder.state = ModelInstanceStateEnum.STARTING
+    result = await _run(model, members)
+    assert not result.deleted
+
+    encoder.state = ModelInstanceStateEnum.RUNNING
+    encoder.restart_count = 1
+
+    result = await _run(model, members)
+    assert [member.role for member in result.deleted] == (
+        ['router'] if encoder_is_startup_peer else []
+    )
+
+    workers = AsyncMock(return_value=[SimpleNamespace(id=1, ip='10.0.0.1')])
+    with patch('gpustack.schemas.workers.Worker.all_by_field', workers):
+        await controllers._record_static_router_membership(_pass(), model, members)
+    try:
+        assert pd_membership.outcome_for(model.id).ok is not encoder_is_startup_peer
+    finally:
+        pd_membership.forget(model.id)
+
+    result = await _run(model, members[:-1])
+    [created] = result.created
+    assert created.role == 'router'
+    assert any(peer['role'] == 'encoder' for peer in created.router_peer_snapshot) is (
+        encoder_is_startup_peer
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "change", ["identity", "restart", "address", "bootstrap", "unknown"]
 )
-async def test_static_router_is_recreated_after_peer_changes(change):
+@pytest.mark.parametrize(
+    "mode,command",
+    [
+        ("vllm-mooncake", None),
+        ("vllm-nixl", "router {% for p in prefill %}--peer {{p.url}} {% endfor %}"),
+        ("custom", "router --peers {{decode_urls | join(',')}}"),
+    ],
+)
+async def test_static_router_is_recreated_after_peer_changes(change, mode, command):
     from gpustack.schemas.models import PortBand
 
-    model, members = await _static_group()
+    model, members = await _static_group(mode)
+    model.roles[-1].run_command = command
     if change == "identity":
         members[0].id = 10
     elif change == "restart":
@@ -1189,6 +1420,21 @@ async def test_static_router_creation_records_expected_peers():
     result = await _run(model, members[:-1])
     assert len(result.created) == 1
     assert result.created[0].router_peer_snapshot == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['custom', 'vllm-nixl'])
+@pytest.mark.parametrize('uses_peers', [True, False])
+async def test_role_command_controls_router_recreation(mode, uses_peers):
+    model, members = await _static_group(mode)
+    model.roles[-1].run_command = (
+        "router --peers {{decode_urls | join(',')}}"
+        if uses_peers
+        else 'router --config /etc/router.json'
+    )
+    members[0].restart_count = 1
+    result = await _run(model, members)
+    assert [i.role for i in result.deleted] == (['router'] if uses_peers else [])
 
 
 @pytest.mark.asyncio
@@ -1225,7 +1471,8 @@ async def test_static_scale_out_waits_for_all_new_members_before_router_recreati
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change,ready", [(False, True), (True, False)])
 async def test_static_membership_status_requires_the_rendered_peers(change, ready):
-    from gpustack.server import controllers, pd_membership
+    from gpustack.server import controllers
+    from gpustack.server.pd import membership as pd_membership
 
     model, members = await _static_group()
     digest = await model_spec_digest(_pass(), model)
@@ -1250,7 +1497,8 @@ async def test_static_membership_status_requires_the_rendered_peers(change, read
 @pytest.mark.asyncio
 @pytest.mark.parametrize("group_id", ["g", "older"])
 async def test_static_membership_reads_worker_addresses_once_per_pass(group_id):
-    from gpustack.server import controllers, pd_membership
+    from gpustack.server import controllers
+    from gpustack.server.pd import membership as pd_membership
 
     model, members = await _static_group()
     router = members[-1].model_copy(
@@ -1324,7 +1572,8 @@ async def test_static_router_removes_a_lost_peer_before_its_replacement_is_ready
 
 @pytest.mark.asyncio
 async def test_static_router_serves_existing_peers_while_scale_out_is_incomplete():
-    from gpustack.server import controllers, pd_membership
+    from gpustack.server import controllers
+    from gpustack.server.pd import membership as pd_membership
 
     model, members = await _static_group(prefill=3)
     added = _instance(4, "prefill", "g", CURRENT)
@@ -1465,6 +1714,25 @@ async def test_new_external_pd_registers_managed_role_with_platform_router(
 
 
 @pytest.mark.asyncio
+async def test_an_independent_auto_role_does_not_pin_its_instance_to_parent_version():
+    from gpustack.server.controllers import _build_instance_create
+
+    model = _model(
+        backend='vLLM',
+        backend_version='0.29.0',
+        roles=[RoleSpec(name='decode', backend='vLLM')],
+    )
+    with patch(
+        'gpustack.server.controllers.get_draft_model_source',
+        AsyncMock(return_value=None),
+    ):
+        row = await _build_instance_create(
+            _pass(), model, model.roles[0], 'g1', 'digest'
+        )
+    assert row.backend_version is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     'parameters,categories,managed',
     [
@@ -1561,6 +1829,29 @@ async def test_model_restart_releases_an_open_pd_drain_without_waiting():
 
 
 @pytest.mark.asyncio
+async def test_saved_restart_does_not_rebuild_an_emptied_legacy_generation():
+    from gpustack.schemas.models import PDRevisionState
+
+    model = _model(roles=_pd_roles())
+    model.pd_revision_state = PDRevisionState(
+        running_revision_id=12, target_revision_id=13, execution_id="next"
+    )
+    model.restarting_since = datetime.now(timezone.utc) - timedelta(days=1)
+    member = _instance(1, role="prefill", group_id="old", spec_digest=CURRENT)
+    member.pd_revision_id = 12
+    member.draining_since = model.restarting_since
+    with patch(
+        "gpustack.server.controllers.load_pd_execution_model",
+        AsyncMock(return_value=model),
+    ):
+        result = await _run(model, [member])
+
+    assert result.deleted == [member]
+    assert not result.created
+    assert result.due == 0
+
+
+@pytest.mark.asyncio
 async def test_stale_pd_drain_still_releases_stop_without_deleting_old_rows():
     from tests.utils.model import new_model_instance_workload
 
@@ -1637,7 +1928,8 @@ async def test_static_hybrid_scale_out_counts_complete_instances_before_refresh(
 
 @pytest.mark.asyncio
 async def test_static_hybrid_scale_out_keeps_existing_router_serving():
-    from gpustack.server import controllers, pd_membership
+    from gpustack.server import controllers
+    from gpustack.server.pd import membership as pd_membership
     from gpustack.utils.pd_router_membership import router_peer_snapshot
 
     worker_ips = {1: '10.0.0.1', 2: '10.0.0.2'}
@@ -1694,3 +1986,90 @@ async def test_static_hybrid_peer_change_refreshes_only_router_while_scale_out_w
     assert [
         peer.model_dump() for peer in members if peer.role != 'router'
     ] == healthy_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('inherited_role', [None, 'decode', 'router'])
+@pytest.mark.parametrize(
+    'field,value',
+    [
+        ('backend', 'SGLang'),
+        ('backend_version', '0.30.0'),
+        ('image_name', 'custom:new'),
+        ('run_command', 'custom-command'),
+    ],
+)
+async def test_parent_launch_fields_only_change_the_generation_when_inherited(
+    inherited_role, field, value
+):
+    model = _model(
+        backend='vLLM',
+        backend_version='0.29.0',
+        roles=[
+            RoleSpec(name=name, backend=None if name == inherited_role else 'vLLM')
+            for name in ('prefill', 'decode', 'router')
+        ],
+    )
+    with patch(
+        'gpustack.server.controllers.GPUInstanceType.all_by_fields',
+        AsyncMock(return_value=[]),
+    ):
+        before = await model_spec_digest(_pass(), model)
+        setattr(model, field, value)
+        after = await model_spec_digest(_pass(), model)
+    assert (before != after) is (inherited_role is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'conflict_source', ['execution_revision_id', 'load_pd_execution_model']
+)
+async def test_sync_replicas_skips_conflicting_pd_plan_without_raising(
+    caplog, conflict_source
+):
+    import logging
+    from gpustack.api.exceptions import ConflictException
+    from gpustack.schemas.models import PDRevisionState
+
+    model = _model(roles=_pd_roles())
+    model.pd_revision_state = PDRevisionState(
+        running_revision_id=10, target_revision_id=11, execution_id='exec'
+    )
+    members = [
+        _instance(1, role='prefill', group_id='1-exec', spec_digest=CURRENT),
+        _instance(2, role='decode', group_id='1-exec', spec_digest=CURRENT),
+    ]
+    if conflict_source == 'execution_revision_id':
+        members[0].pd_revision_id = 10
+        members[1].pd_revision_id = 11
+        load_patch = patch(
+            'gpustack.server.controllers.load_pd_execution_model',
+            AsyncMock(return_value=model),
+        )
+        expected_msg = 'The PD group has conflicting revision bindings'
+    else:
+        members[0].pd_revision_id = 10
+        members[1].pd_revision_id = 10
+        load_patch = patch(
+            'gpustack.server.controllers.load_pd_execution_model',
+            AsyncMock(
+                side_effect=ConflictException(
+                    message='The bound PD plan is unavailable'
+                )
+            ),
+        )
+        expected_msg = 'The bound PD plan is unavailable'
+
+    with (
+        load_patch,
+        caplog.at_level(logging.WARNING, logger='gpustack.server.controllers'),
+    ):
+        result = await _run(model, members)
+
+    assert result.due is None
+    assert not result.created
+    assert not result.deleted
+    assert any(
+        expected_msg in record.message and model.name in record.message
+        for record in caplog.records
+    )

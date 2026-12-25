@@ -1,13 +1,13 @@
 import argparse
 
 from gpustack import __benchmark_runner_version__, __operator_version__
-from gpustack_higress_plugins import __version__ as __higress_plugins_version__
 
 from gpustack_runtime.cmds import (
     CopyImagesSubCommand,
     ListImagesSubCommand,
     SaveImagesSubCommand,
     LoadImagesSubCommand,
+    PlatformedImage,
     append_images,
 )
 
@@ -16,7 +16,12 @@ from gpustack.extension import iter_plugin_classes, Plugin
 from gpustack.utils.envs import get_gpustack_env
 
 # The higress version should be sync with HIGRESS_VERSION in pack/Dockerfile.
-higress_version = "2.1.9"
+higress_version = "2.2.8"
+
+# Keep in sync with ALLOY_VERSION / TEMPO_VERSION in pack/Dockerfile and
+# charts/gpustack-chart/templates/{alloy,tempo}.yaml.
+alloy_version = "v1.22.0"
+tempo_version = "2.10.10"
 
 ssh_server_version = "v1.4.0"
 kueue_version = "v0.18.11"
@@ -29,23 +34,27 @@ csi_snapshotter_version = "v8.6.0"
 csi_livenessprobe_version = "v2.19.0"
 csi_node_driver_registrar_version = "v2.17.0"
 topograph_version = "v1.0.0"
-mooncake_version = "0.3.13.post1-cpu"
-llm_router_version = "v0.4.0"
+mooncake_version = "0.3.14-cpu"
+model_transfer_version = "v0.1.2"
+modelexpress_server_version = "v0.9.0"
+llm_router_version = "v0.6.4"
 envoy_version = "distroless-v1.33.2"
-llm_d_router_disagg_sidecar_version = "v0.11.0"
+llm_d_router_disagg_sidecar_version = "v1.1.0"
 python_version = "3.12-alpine"
 
 # Append images used by GPUStack here. The GPUStack image itself is appended
 # from _append_self_image() instead, since it cannot be resolved at import time.
 append_images(
     f"gpustack/benchmark-runner:{__benchmark_runner_version__}",
-    f"gpustack/higress-plugins:{__higress_plugins_version__}",
     f"gpustack/mirrored-higress-higress:{higress_version}",
     f"gpustack/mirrored-higress-pilot:{higress_version}",
     f"gpustack/mirrored-higress-gateway:{higress_version}",
+    f"gpustack/mirrored-alloy:{alloy_version}",
+    f"gpustack/mirrored-tempo:{tempo_version}",
     # GPUStack Operator and its workload dependencies.
     # Includes SSH instances, Kueue, node discovery, and CSI storage.
-    # Optional workloads use Topograph, Mooncake, routers, and the Python downloader.
+    # Optional workloads use Topograph, Mooncake, model delivery, routers,
+    # and the Python downloader.
     f"gpustack/gpustack-operator:{__operator_version__}",
     f"gpustack/ssh-server:{ssh_server_version}",
     f"gpustack/mirrored-kueue:{kueue_version}",
@@ -59,6 +68,10 @@ append_images(
     f"gpustack/mirrored-csi-node-driver-registrar:{csi_node_driver_registrar_version}",
     f"gpustack/mirrored-nvidia-topograph:{topograph_version}",
     f"gpustack/mirrored-mooncake:{mooncake_version}",
+    f"gpustack/model-transfer:{model_transfer_version}-cuda12.9",
+    f"gpustack/model-transfer:{model_transfer_version}-rocm7.2",
+    f"gpustack/model-transfer:{model_transfer_version}-cann9.3-a5",
+    f"gpustack/mirrored-modelexpress-server:{modelexpress_server_version}",
     f"gpustack/llm-router:{llm_router_version}",
     f"gpustack/mirrored-envoy:{envoy_version}",
     f"gpustack/mirrored-llm-d-router-disagg-sidecar:{llm_d_router_disagg_sidecar_version}",
@@ -101,8 +114,63 @@ def _append_plugin_images():
             ) from e
 
 
+def _add_platformed_image(
+    platforms_by_image: dict[str, list[str]], image: str, *platforms: str
+) -> None:
+    name = image.removeprefix("docker.io/")
+    entry = platforms_by_image.setdefault(name, [])
+    for platform in platforms:
+        if platform not in entry:
+            entry.append(platform)
+
+
+def _pd_router_images() -> list[PlatformedImage]:
+    """Collect PD CPU router images without requiring database initialization."""
+    from gpustack.schemas.role_images import embedded_role_images
+    from gpustack.utils.motor_kv_conductor import MOTOR_IMAGE, MOTOR_IMAGE_PLATFORM
+    from gpustack.utils.pd_router_launch import (
+        LEGACY_NATIVE_VLLM_ROUTER_IMAGE,
+        NATIVE_VLLM_ROUTER_AMD64_IMAGE,
+    )
+
+    platforms_by_image: dict[str, list[str]] = {}
+    catalog = embedded_role_images()
+    if catalog is not None:
+        active = [img for img in catalog.images if not img.deprecated]
+        for role_image in active:
+            _add_platformed_image(
+                platforms_by_image, role_image.image, role_image.platform
+            )
+        motor_programs = {"MindIE-Motor", "KV Conductor"}
+        if not any(
+            program.name in motor_programs for img in active for program in img.programs
+        ):
+            _add_platformed_image(platforms_by_image, MOTOR_IMAGE, MOTOR_IMAGE_PLATFORM)
+    else:
+        _add_platformed_image(
+            platforms_by_image, NATIVE_VLLM_ROUTER_AMD64_IMAGE, "linux/amd64"
+        )
+        _add_platformed_image(
+            platforms_by_image,
+            LEGACY_NATIVE_VLLM_ROUTER_IMAGE,
+            "linux/amd64",
+            "linux/arm64",
+        )
+        _add_platformed_image(platforms_by_image, MOTOR_IMAGE, MOTOR_IMAGE_PLATFORM)
+
+    return [
+        PlatformedImage(name=name, platforms=platforms)
+        for name, platforms in platforms_by_image.items()
+    ]
+
+
+def _append_pd_router_images():
+    append_images(*_pd_router_images())
+
+
 def setup_images_cmd(subparsers: argparse._SubParsersAction):
     _append_self_image()
+    _append_pd_router_images()
     _append_plugin_images()
     ListImagesSubCommand.register(subparsers)
     SaveImagesSubCommand.register(subparsers)

@@ -21,7 +21,7 @@ GPUStack は、クラスター単位のワーカー管理と複数のクラス�
    - `Specify the worker IP` でワーカー IP を指定するか、`Auto-detect the Worker IP` で自動検出させます。ワーカー IP にサーバーからアクセスできることを確認してください。
    - ワーカーコンテナーの `Additional Volume Mount` を指定します。マウント先のパスは、既存のモデルファイルの再利用に使用できます。
 
-7. `Run command` でワーカーコンテナーを作成し、起動します。bash スクリプトをコピーして対象環境で実行します。
+7. `Run command` で生成されたコマンドをコピーし、ワーカーノードで実行します。コマンドを自分で用意する場合は、`--token` でクラスター登録トークンを渡すか、ワーカーコンテナー内で `GPUSTACK_TOKEN` を設定します。
 
 クラスター作成後にワーカーを追加することもできます。
 
@@ -56,10 +56,12 @@ GPUStack は、クラスター単位のワーカー管理と複数のクラス�
 `Advanced` 設定では、次の Kubernetes デプロイオプションを設定できます。
 
 - `Namespace` — クラスターのマニフェストの生成先となる Kubernetes 名前空間です。空の場合は `gpustack-system` を使用します。
-- `Volume Mounts` — すべてのワーカーポッドにマウントする追加ボリュームです。各マウントに `Volume Name`、`Container Path`、`Read Only` フラグを指定し、`Source Type` を選択します。
+- `Volume Mounts` — すべてのワーカーポッドにマウントするボリュームです。最初のエントリーは gpustack のデータディレクトリ用に予約されており、サーバーが所有します。それ以外のエントリーはユーザー側で設定でき、それぞれに `Volume Name`、`Container Path`、`Read Only` フラグを指定して `Source Type` を選択します。
     - `Host Path` — ノード上のパスです。`Path Type`（例: `Directory`、`Directory (create if not exists)`、`File`、`Socket`、`Character Device`、`Block Device`）を指定します。
     - `Persistent Volume Claim (PVC)` — 既存の `PVC Name` です。読み取り専用に設定することもできます。
     - `ConfigMap` — `ConfigMap Name` です。存在を任意とする設定もできます。
+
+    予約されたエントリーは常に先頭にあり、名前は常に `gpustack-data-dir`、マウント先は常に `/var/lib/gpustack` で読み書き可能、ソースは常に `Host Path` です。UI はこれらの項目をロックし、編集できるのはノード上のパスだけです。サーバーは保存のたびにこれらを書き換えます。削除、並べ替え、別のソース種別の指定はできません。API で送信する `k8s_options` はこのスロットにこのエントリーを含める必要があり、含まないリクエストは補完されず拒否されます。`k8s_options` は保存済みの設定を丸ごと置き換えるため、このエントリーのないペイロードは通常 `Namespace` や `GPU Service` の設定も同時に失っているからです。更新で `k8s_options` を省略することが、「保存済みの設定を変更しない」という意思表示になります。保存済みの設定にこのエントリーがないクラスターは、[Kubernetes クラスターの設定を保存できない](../troubleshooting.md#kubernetes-cluster-settings-cannot-be-saved) の手順で修復します。
 - `Image Credentials` — プライベートレジストリーから GPUStack イメージを取得する際に使うイメージプルシークレットです。エントリーごとに `Registry`、`Username`、`Password` を指定します。
 - `Node Selector` — このクラスターの GPUStack ワークロードを、ラベルが一致するノードに限定します。チャートの `global.nodeSelector` として渡され、各コンポーネントがフォールバック先として参照するため、ワーカー DaemonSet とオペレーターに適用されます。また、この設定に対応するオペレーターリリースでは、オペレーターがデプロイするコンポーネント（Kueue、Node Feature Discovery のコントロールプレーン、CSI コントローラー）にも適用されます。意図的に対象外となるワークロードが 2 種類あります。1 つは、対象ノード全体をカバーする必要がある Node Feature Discovery のラベラーと CSI ノードプラグインです。これらを限定すると、ほかのすべてのノードにラベルが付かなくなり、ワーカー自身が選択条件に使うラベルも失われます。もう 1 つはチャートのインストールフックです。リリースが存在する前に実行されるため、リリース自身が付けるラベルを待つことはできません。ワーカー DaemonSet は、これらのラベルに加えて GPU ベンダーラベルも保持します。ノードは両方に一致する必要があります。
 - `Default Container Registry` — このクラスターの GPUStack イメージを解決する際に使うデフォルトのレジストリーです。未設定の場合はサーバーのデフォルトにフォールバックします（プレースホルダーは `docker.io`）。
@@ -300,10 +302,12 @@ cache_dir: "/var/lib/gpustack/cache"
 log_dir: "/var/lib/gpustack/log"
 bin_dir: "/var/lib/gpustack/bin"
 # ========= container & image ===========
+container_namespace: "gpustack"
 image_name_override: "gpustack/gpustack:main"
 image_repo: "gpustack/gpustack"
 # ========= service & networking ===========
 worker_ifname: en0
+# kv_transfer_ifname: "ens5f0"
 worker_port: 10150
 worker_metrics_port: 10151
 disable_worker_metrics: false
@@ -321,9 +325,13 @@ enable_hf_transfer: false
 insecure_tls: false
 ```
 
+`kv_transfer_ifname` は、組み込みの vLLM NIXL と SGLang NIXL のデプロイが KV 転送に使用するクラスターの既定のデバイスを設定します。インターフェース名がノードごとに異なる場合は、**Workerを編集**で各ノードのローカルデバイスを指定してください。[KV 転送のインターフェース](pd-disaggregation.md#the-kv-transfer-interface)を参照してください。
+
 上記の YAML は、`Worker Configuration YAML` で現在サポートしているすべてのオプションを示しています。各オプションの意味は、GPUStack の[設定ファイルのドキュメント](../cli-reference/start.md#config-file)を参照してください。`proxy_mode` オプションは、サーバーからワーカーへの接続方法を制御します。[ワーカー接続モード](#worker-connection-modes)を参照してください。
 
-`Docker` クラスターと `Kubernetes` クラスターのどちらも、デフォルトのコンテナーレジストリーをここで設定しなくなりました。代わりに、`Advanced` 設定にあるクラスター単位の `Default Container Registry` オプションで設定してください。`Kubernetes` クラスターの名前空間も同様に、`Namespace` オプションで設定します（[Kubernetes クラスターのオプション](#kubernetes-cluster-options)を参照）。
+`container_namespace` は、GPUStack のデフォルトのワーカー、ランナー、ランタイムイメージが使用する `gpustack` 名前空間を置き換えます。例えば、クラスターの `Default Container Registry` を `registry.example.com` に、`container_namespace: gpustack-ai` を設定すると、デフォルトのワーカーイメージは `registry.example.com/gpustack-ai/gpustack:<version>` に解決され、ランナーとランタイムイメージはそれぞれ `registry.example.com/gpustack-ai/runner` と `registry.example.com/gpustack-ai/runtime` 以下に解決されます。明示的な `image_name_override` はこの設定より優先されます。明示的なクラスターの `image_repo` はワーカーイメージだけを上書きし、ランナーとランタイムイメージは引き続き `container_namespace` を使用します。
+
+`Docker` と `Kubernetes` のどちらのクラスターでも、デフォルトのコンテナーレジストリーはこの YAML では設定しません。代わりに、`Advanced` 設定にあるクラスター単位の `Default Container Registry` オプションで設定してください。`Kubernetes` クラスターの `Namespace` オプションは、コンテナーイメージの名前空間ではなく Kubernetes リソースの名前空間を制御します（[Kubernetes クラスターのオプション](#kubernetes-cluster-options)を参照）。
 
 ## ワーカー接続モード { #worker-connection-modes }
 
@@ -334,6 +342,10 @@ insecure_tls: false
 - `tunnel` — ワーカーはサーバーへの 1 本の**アウトバウンド** WebSocket 接続を維持し、サーバーはこのトンネルだけを通じてワーカーにアクセスします。ワーカーがサーバーからのインバウンド接続を受け付けられない場合に使用します。
 
 デフォルトは、サーバー内の組み込みワーカーでは `direct`、スタンドアロンワーカーでは `worker` です。
+
+!!! note
+
+    どのプロキシモードでも、Kubernetes デプロイではワーカーの `--server-url`（登録、ハートビート、watch、tunnel WebSocket）が Higress ゲートウェイを**経由せず**サーバーに直接届くようにしてください。ゲートウェイの ingress アドレスを指していると、ゲートウェイの再起動や OOMKill ですべてのワーカーが同時に切断されます。その影響は [ワーカーをサーバーに直接接続する](../installation/helm.md#connecting-workers-directly-to-the-server) を参照してください。サーバーのクラスター内 Service アドレスを優先してください。Docker や埋め込み構成は事情が異なります。そこではサーバーの `port`（デフォルト 80）が埋め込み Higress のリスナーそのもので、API は `api_port`（デフォルト 30080）で待ち受けます。そのためリクエスト Host を使う既定の Add Worker コマンドでは、ワーカーはゲートウェイ経由で接続します。`--server-url` に API ポートを指定するのは、ワーカーからそのポートに到達できる場合のみにしてください。
 
 ### トンネルモード（ファイアウォールまたは NAT 配下のワーカー） { #tunnel-mode-worker-behind-a-firewall-or-nat }
 

@@ -1,4 +1,6 @@
 import asyncio
+import json
+import logging
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -1164,6 +1166,84 @@ async def test_update_model_route_notifies_created_model_targets(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_update_route_rename_without_targets_keeps_targets(monkeypatch):
+    # A PUT carrying only a new name keeps the existing targets and moves
+    # them to the renamed route.
+    _capture_target_updates(monkeypatch)
+    route = SimpleNamespace(
+        id=1,
+        name="r1",
+        targets=1,
+        ready_targets=1,
+        owner_principal_id=None,
+        deleted_at=None,
+        meta=None,
+    )
+    target = ModelRouteTarget(
+        id=1,
+        name="r1-abcde",
+        route_name="r1",
+        route_id=1,
+        model_id=5,
+        weight=1,
+        state=TargetStateEnum.ACTIVE,
+    )
+    monkeypatch.setattr(model_routes, "assert_resource_visible", lambda *a, **k: None)
+    monkeypatch.setattr(
+        model_routes, "revoke_model_access_cache", AsyncMock(return_value=None)
+    )
+
+    async def fake_one_by_fields(session, fields, **kw):
+        return None
+
+    async def fake_one_by_id(session=None, id=None, **kw):
+        return route
+
+    async def fake_all_by_field(session=None, field=None, value=None, **kw):
+        return [target]
+
+    async def fake_dispatch(action, route_, plugins, session):
+        return None
+
+    monkeypatch.setattr(ModelRoute, "one_by_fields", fake_one_by_fields)
+    monkeypatch.setattr(ModelRoute, "one_by_id", fake_one_by_id)
+    monkeypatch.setattr(ModelRouteTarget, "all_by_field", fake_all_by_field)
+    monkeypatch.setattr(model_routes, "dispatch_route_hooks", fake_dispatch)
+    monkeypatch.setattr(
+        model_routes.ModelRouteService, "update", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        model_routes, "_route_with_fresh_lb_mode", AsyncMock(return_value=route)
+    )
+    events = []
+    session = MagicMock(commit=AsyncMock(side_effect=lambda: events.append("commit")))
+
+    async def fake_evict(self, route_, *old_names):
+        events.append(("evict", old_names))
+
+    monkeypatch.setattr(
+        model_routes.ModelRouteService, "evict_route_caches", fake_evict
+    )
+
+    result = await model_routes.update_model_route(
+        id=1,
+        session=session,
+        ctx=MagicMock(),
+        input=ModelRouteUpdate(name="r2"),
+    )
+    assert result is route
+    # The old and new names are evicted after the commit that writes the
+    # rename (taking the route lock commits earlier reads first).
+    assert events[-2:] == ["commit", ("evict", ("r1",))]
+    assert target.route_name == "r2"
+    assert target.model_id == 5
+    # A name-only update leaves the target's configuration as it is, so a
+    # ready target stays ACTIVE and the route stays ready under its new name.
+    assert target.state == TargetStateEnum.ACTIVE
+    assert (route.targets, route.ready_targets) == (1, 1)
+
+
+@pytest.mark.asyncio
 async def test_batch_rejects_mixed_weights(monkeypatch):
     """A write that would leave some targets weighted and others not is
     rejected at the API on the post-write ROW state: LB cannot render
@@ -1304,6 +1384,74 @@ async def test_update_targets_noop_does_not_write(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_set_fallback_clear_restores_weight_for_lb_split(monkeypatch):
+    # Clearing the fallback codes turns a weight-0 fallback row back into
+    # an LB candidate. With weighted siblings, keeping weight 0 would be a
+    # mix LB cannot render — the endpoint must restore the default weight
+    # rather than reject the update that turns the fallback off.
+    from gpustack.schemas.model_routes import SetFallbackTargetInput
+
+    existing = ModelRouteTarget(
+        id=1,
+        name="r1-fb",
+        route_name="r1",
+        route_id=1,
+        model_id=5,
+        weight=0,
+        fallback_status_codes=["5xx"],
+        state=TargetStateEnum.ACTIVE,
+    )
+    sibling = ModelRouteTarget(
+        id=2,
+        name="r1-main",
+        route_name="r1",
+        route_id=1,
+        model_id=6,
+        weight=80,
+        state=TargetStateEnum.ACTIVE,
+    )
+
+    async def fake_one_by_id(session, id, options=None):
+        return existing
+
+    async def fake_all_by_field(session, field, value, **kwargs):
+        return [existing, sibling]
+
+    monkeypatch.setattr(ModelRouteTarget, "one_by_id", fake_one_by_id)
+    monkeypatch.setattr(ModelRouteTarget, "all_by_field", fake_all_by_field)
+    monkeypatch.setattr(ModelRouteTarget, "update", AsyncMock())
+    monkeypatch.setattr(model_routes, "assert_resource_visible", MagicMock())
+    monkeypatch.setattr(model_routes, "_refresh_route_lb_mode", AsyncMock())
+    monkeypatch.setattr(model_routes, "_apply_target_plugin_sections", AsyncMock())
+    session = MagicMock()
+    session.commit = AsyncMock()
+    session.rollback = AsyncMock()
+
+    result = await model_routes.set_fallback_target(
+        id=1,
+        session=session,
+        ctx=MagicMock(),
+        input=SetFallbackTargetInput(fallback_status_codes=None),
+    )
+
+    assert result.fallback_status_codes is None
+    assert existing.weight == 100
+
+
+@pytest.mark.asyncio
+async def test_set_fallback_clear_with_empty_list_normalizes(monkeypatch):
+    # An empty list means the same as no codes: the validator normalizes
+    # it to None, so the clearing path (weight restore included) runs
+    # rather than storing a falsy-but-present value that later trips the
+    # weight consistency check.
+    from gpustack.schemas.model_routes import SetFallbackTargetInput
+
+    assert (
+        SetFallbackTargetInput(fallback_status_codes=[]).fallback_status_codes is None
+    )
+
+
+@pytest.mark.asyncio
 async def test_update_targets_clears_nulled_optional_fields(monkeypatch):
     # An explicit null clears optional fields (e.g. removing a LoRA override or
     # a fallback config) instead of being silently dropped by exclude_none.
@@ -1398,6 +1546,65 @@ async def test_update_targets_keeps_omitted_fields(monkeypatch):
     assert source["weight"] == 9
     # overridden_model_name was not sent, so it is preserved.
     assert source["overridden_model_name"] == "base:lora"
+
+
+@pytest.mark.asyncio
+async def test_update_targets_keeps_state_when_reference_is_unchanged(monkeypatch):
+    # A weight or fallback edit leaves the target pointing at the same model,
+    # so its state is preserved: flipping it UNAVAILABLE would drain the
+    # route's destinations and tear down its gateway artifacts for a pass.
+    captured = _capture_target_updates(monkeypatch)
+    existing = ModelRouteTarget(
+        id=1,
+        name="r1-abcde",
+        route_name="r1",
+        route_id=1,
+        model_id=5,
+        weight=100,
+        state=TargetStateEnum.ACTIVE,
+    )
+
+    await model_routes.update_model_route_targets(
+        session=MagicMock(),
+        targets=[
+            ModelRouteTargetUpdateItem(
+                id=1,
+                model_id=5,
+                weight=0,
+                fallback_status_codes=["4xx", "5xx"],
+            )
+        ],
+        existing_target_map={1: existing},
+    )
+
+    assert len(captured) == 1
+    assert "state" not in captured[0]
+    assert existing.state is TargetStateEnum.ACTIVE
+
+
+@pytest.mark.asyncio
+async def test_update_targets_revalidates_when_model_reference_changes(monkeypatch):
+    # Pointing the target at a different deployment still needs the controller
+    # to re-derive readiness, so the state goes UNAVAILABLE as before.
+    captured = _capture_target_updates(monkeypatch)
+    existing = ModelRouteTarget(
+        id=1,
+        name="r1-abcde",
+        route_name="r1",
+        route_id=1,
+        model_id=5,
+        weight=1,
+        state=TargetStateEnum.ACTIVE,
+    )
+
+    await model_routes.update_model_route_targets(
+        session=MagicMock(),
+        targets=[ModelRouteTargetUpdateItem(id=1, model_id=6, weight=1)],
+        existing_target_map={1: existing},
+    )
+
+    assert len(captured) == 1
+    assert captured[0]["state"] is TargetStateEnum.UNAVAILABLE
 
 
 @pytest.mark.asyncio
@@ -1569,6 +1776,9 @@ async def test_add_targets_commits_recounted_route_counters(monkeypatch):
     monkeypatch.setattr(model_routes, "_refresh_route_lb_mode", AsyncMock())
     monkeypatch.setattr(model_routes, "_apply_target_plugin_sections", AsyncMock())
     monkeypatch.setattr(ModelRoute, "one_by_id", AsyncMock(return_value=route))
+    monkeypatch.setattr(
+        model_routes, "_route_write_provider_ids", AsyncMock(return_value=set())
+    )
     monkeypatch.setattr(model_routes, "assert_resource_visible", lambda *a, **k: None)
 
     await model_routes.add_model_route_targets(
@@ -1588,7 +1798,7 @@ async def test_add_targets_commits_recounted_route_counters(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_update_target_recounts_route_counters(monkeypatch):
+async def test_update_target_recounts_route_counters(monkeypatch, caplog):
     """Editing a target rewrites its state (a model switch goes
     UNAVAILABLE until the controller re-validates), so the route's
     counters must follow in the same commit: the after-commit event
@@ -1600,7 +1810,7 @@ async def test_update_target_recounts_route_counters(monkeypatch):
         name="r1",
         targets=1,
         ready_targets=1,
-        owner_principal_id=None,
+        owner_principal_id=9,
     )
     existing = ModelRouteTarget(
         id=2,
@@ -1633,16 +1843,93 @@ async def test_update_target_recounts_route_counters(monkeypatch):
     monkeypatch.setattr(model_routes, "_apply_target_plugin_sections", AsyncMock())
     monkeypatch.setattr(model_routes, "assert_resource_visible", lambda *a, **k: None)
 
+    caplog.set_level(logging.INFO, logger="gpustack.api.management_audit")
     await model_routes.update_model_route_target(
         id=2,
         session=MagicMock(commit=AsyncMock()),
-        ctx=MagicMock(),
+        ctx=_ctx(user_id=4, current_principal_id=9),
         input=ModelRouteTargetUpdateWithPlugins(model_id=5, weight=1),
     )
 
     # the provider->model switch went UNAVAILABLE in this very transaction
     assert existing.state == TargetStateEnum.UNAVAILABLE
     assert committed == {"targets": 1, "ready_targets": 0}
+    event = json.loads(
+        next(
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "gpustack.api.management_audit"
+        )
+    )
+    assert event["action"] == "model_route_target.update"
+    assert event["result"] == "committed"
+    assert event["tenant_id"] == 9
+    assert event["resource_id"] == 2
+    assert event["config"] == {"route_id": 1, "model_id": 5, "weight": 1}
+
+
+@pytest.mark.asyncio
+async def test_update_target_keeps_groups_the_request_does_not_set(monkeypatch):
+    """PUT replaces a target, but a client written before ``groups``
+    existed sends the whole target without it. That must not clear the
+    stored membership: a group's last member gone removes its matcher, and
+    the requests it narrowed reach the rest of the pool. Setting the field
+    still wins -- an empty list clears it."""
+    route = ModelRoute(
+        id=1, name="r1", targets=1, ready_targets=1, owner_principal_id=None
+    )
+    existing = ModelRouteTarget(
+        id=2,
+        name="r1-fghij",
+        route_name="r1",
+        route_id=1,
+        provider_id=10,
+        overridden_model_name="gpt-4",
+        weight=1,
+        state=TargetStateEnum.ACTIVE,
+        groups=["vip"],
+    )
+    updates = _capture_target_updates(monkeypatch)
+
+    async def fake_all_by_field(session=None, field=None, value=None, **kwargs):
+        return [existing]
+
+    async def fake_service_update(self, model_route, source=None, auto_commit=True):
+        return None
+
+    monkeypatch.setattr(ModelRouteTarget, "one_by_id", AsyncMock(return_value=existing))
+    monkeypatch.setattr(ModelRoute, "one_by_id", AsyncMock(return_value=route))
+    monkeypatch.setattr(
+        model_routes, "_route_write_provider_ids", AsyncMock(return_value=set())
+    )
+    monkeypatch.setattr(ModelRouteTarget, "all_by_field", fake_all_by_field)
+    monkeypatch.setattr(model_routes, "validate_targets", AsyncMock(return_value=None))
+    monkeypatch.setattr(model_routes.ModelRouteService, "update", fake_service_update)
+    monkeypatch.setattr(model_routes, "_refresh_route_lb_mode", AsyncMock())
+    monkeypatch.setattr(model_routes, "_apply_target_plugin_sections", AsyncMock())
+    monkeypatch.setattr(model_routes, "assert_resource_visible", lambda *a, **k: None)
+
+    for payload, expected in (
+        ({"provider_id": 10, "overridden_model_name": "gpt-4", "weight": 2}, ["vip"]),
+        (
+            {
+                "provider_id": 10,
+                "overridden_model_name": "gpt-4",
+                "weight": 2,
+                "groups": [],
+            },
+            [],
+        ),
+    ):
+        existing.groups = ["vip"]
+        existing.weight = 1
+        await model_routes.update_model_route_target(
+            id=2,
+            session=MagicMock(commit=AsyncMock()),
+            ctx=MagicMock(),
+            input=ModelRouteTargetUpdateWithPlugins(**payload),
+        )
+        assert updates[-1]["groups"] == expected, payload
 
 
 @pytest.mark.asyncio
@@ -1702,6 +1989,9 @@ async def test_delete_target_recounts_route_counters(monkeypatch):
         committed["ready_targets"] = model_route.ready_targets
 
     monkeypatch.setattr(ModelRouteTarget, "one_by_id", AsyncMock(return_value=deleted))
+    monkeypatch.setattr(
+        ModelRoute, "one_by_id", AsyncMock(return_value=deleted.model_route)
+    )
     monkeypatch.setattr(ModelRouteTarget, "all_by_field", fake_all_by_field)
     monkeypatch.setattr(ModelRouteTarget, "delete", AsyncMock())
     monkeypatch.setattr(model_routes, "dispatch_target_hooks", AsyncMock())
@@ -1716,3 +2006,212 @@ async def test_delete_target_recounts_route_counters(monkeypatch):
     )
 
     assert committed == {"targets": 1, "ready_targets": 0}
+
+
+class TestValidateTargetsDecisionProvider:
+    """A gpustack-lb-typesafe (Jev decision service) provider is a valid
+    inference route target: the decision contract is served through the
+    route as a passthrough provider, so only the ordinary checks (model
+    name, tenant alignment) apply."""
+
+    def _provider(self):
+        from gpustack.schemas.model_provider import (
+            ModelProvider,
+            ModelProviderTypeEnum,
+            ProviderModel,
+            TypesafeConfig,
+        )
+
+        return ModelProvider(
+            id=2,
+            name="jev",
+            owner_principal_id=None,
+            config=TypesafeConfig.model_validate(
+                {"type": ModelProviderTypeEnum.GPUSTACK_LB_TYPESAFE.value}
+            ),
+            models=[ProviderModel(name="jev-latest", category="decision")],
+        )
+
+    @pytest.mark.asyncio
+    async def test_decision_provider_target_passes_validation(self, monkeypatch):
+        provider = self._provider()
+
+        async def fake_one_by_id(session=None, id=None, **kw):
+            return provider
+
+        monkeypatch.setattr(model_routes.ModelProvider, "one_by_id", fake_one_by_id)
+
+        fallback = await model_routes.validate_targets(
+            session=MagicMock(),
+            targets=[
+                ModelRouteTargetUpdateItem(
+                    provider_id=2,
+                    overridden_model_name="jev-latest",
+                    weight=1,
+                )
+            ],
+        )
+
+        assert fallback is None
+
+    @pytest.mark.asyncio
+    async def test_decision_provider_target_still_checks_model_name(self, monkeypatch):
+        provider = self._provider()
+
+        async def fake_one_by_id(session=None, id=None, **kw):
+            return provider
+
+        monkeypatch.setattr(model_routes.ModelProvider, "one_by_id", fake_one_by_id)
+
+        with pytest.raises(InvalidException, match="not supported by provider"):
+            await model_routes.validate_targets(
+                session=MagicMock(),
+                targets=[
+                    ModelRouteTargetUpdateItem(
+                        provider_id=2,
+                        overridden_model_name="jev-unknown",
+                        weight=1,
+                    )
+                ],
+            )
+
+    @staticmethod
+    def _vllm_decision_model():
+        from gpustack.schemas.models import Model
+
+        return Model(
+            id=5,
+            name="jev-vllm",
+            replicas=1,
+            categories=["decision"],
+            meta={"decision_image_input": "images"},
+        )
+
+    @staticmethod
+    def _backend_only_decision_model(backend):
+        """A decision deployment whose row predates the declaration: no
+        meta key, the backend alone decides what it accepts."""
+        from gpustack.schemas.models import Model
+
+        return Model(
+            id=5,
+            name="jev-legacy",
+            replicas=1,
+            categories=["decision"],
+            meta={},
+            backend=backend,
+        )
+
+    @pytest.mark.asyncio
+    async def test_decision_provider_cannot_join_an_images_only_deployment(
+        self, monkeypatch
+    ):
+        # assets-only (hosted TypeSafe) and images-only (vLLM) cannot be
+        # served by one request shape: the route is refused up front rather
+        # than publishing a contract that fails one side.
+        provider = self._provider()
+        model = self._vllm_decision_model()
+
+        async def fake_provider(session=None, id=None, **kw):
+            return provider
+
+        async def fake_model(session=None, id=None, **kw):
+            return model
+
+        monkeypatch.setattr(model_routes.ModelProvider, "one_by_id", fake_provider)
+        monkeypatch.setattr(model_routes.Model, "one_by_id", fake_model)
+
+        with pytest.raises(InvalidException, match="cannot mix"):
+            await model_routes.validate_targets(
+                session=MagicMock(),
+                targets=[
+                    ModelRouteTargetUpdateItem(
+                        provider_id=2, overridden_model_name="jev-latest", weight=1
+                    ),
+                    ModelRouteTargetUpdateItem(model_id=5, weight=1),
+                ],
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "backend,refused",
+        [("vllm", True), ("some-engine", False)],
+    )
+    async def test_a_declaration_less_row_falls_back_to_its_backend(
+        self, monkeypatch, backend, refused
+    ):
+        # A row created before the declaration existed carries no key: a
+        # vLLM backend still means images-only, so the provider cannot join
+        # it; a backend outside the declared map accepts both and may.
+        provider = self._provider()
+        model = self._backend_only_decision_model(backend)
+
+        async def fake_provider(session=None, id=None, **kw):
+            return provider
+
+        async def fake_model(session=None, id=None, **kw):
+            return model
+
+        monkeypatch.setattr(model_routes.ModelProvider, "one_by_id", fake_provider)
+        monkeypatch.setattr(model_routes.Model, "one_by_id", fake_model)
+        targets = [
+            ModelRouteTargetUpdateItem(
+                provider_id=2, overridden_model_name="jev-latest", weight=1
+            ),
+            ModelRouteTargetUpdateItem(model_id=5, weight=1),
+        ]
+        if refused:
+            with pytest.raises(InvalidException, match="cannot mix"):
+                await model_routes.validate_targets(
+                    session=MagicMock(), targets=targets
+                )
+            return
+        fallback = await model_routes.validate_targets(
+            session=MagicMock(), targets=targets
+        )
+        assert fallback is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level", ["route", "target"])
+async def test_invalid_plugins_section_names_the_row_before_rollback(
+    monkeypatch, level
+):
+    # The rollback expires the ORM instance, and the refresh a later
+    # attribute read would trigger cannot run its IO from that sync
+    # context; the answer must be the validation error, naming the row
+    # from a read taken before the rollback.
+    class Expired(Exception):
+        pass
+
+    class Row:
+        expired = False
+
+        @property
+        def name(self):
+            if self.expired:
+                raise Expired("attribute read after rollback")
+            return "the-row"
+
+    class Session:
+        def __init__(self, row):
+            self.row = row
+
+        async def rollback(self):
+            self.row.expired = True
+
+    async def refuse(*args, **kwargs):
+        raise ValueError("unsupported condition")
+
+    row = Row()
+    session = Session(row)
+    helper = {
+        "route": "_dispatch_route_hooks_or_400",
+        "target": "_dispatch_target_hooks_or_400",
+    }[level]
+    monkeypatch.setattr(
+        model_routes, "dispatch_" + level + "_hooks", refuse, raising=True
+    )
+    with pytest.raises(InvalidException) as info:
+        await getattr(model_routes, helper)(session, "update", row, {})
+    assert "'the-row': unsupported condition" in info.value.message

@@ -31,6 +31,7 @@ class ModelInstanceProxyModeEnum(str, Enum):
     WORKER - Proxy through the worker
     DIRECT - Direct access to the model instance
     DELEGATED - Preserved for proxying through cluster gateway (not implemented yet)
+    TUNNEL - Worker dials out to the server over a tunnel (for workers behind firewall/NAT)
     """
 
     WORKER = "worker"
@@ -69,6 +70,7 @@ class PredefinedConfig(SensitivePredefinedConfig):
     bin_dir: Optional[str] = None
     benchmark_dir: Optional[str] = None
     system_default_container_registry: Optional[str] = None
+    container_namespace: Optional[str] = None
     image_name_override: Optional[str] = None
     image_repo: str = "gpustack/gpustack"
     benchmark_image_repo: str = (
@@ -129,6 +131,8 @@ class PredefinedConfigNoDefaults(PredefinedConfig):
     benchmark_image_repo: Optional[str] = None
     gateway_mode: Optional[str] = None
     gateway_namespace: Optional[str] = None
+    # Cluster default read by each P/D instance at startup.
+    kv_transfer_ifname: Optional[str] = None
 
 
 class PredefinedConfigPublic(PredefinedConfigNoDefaults):

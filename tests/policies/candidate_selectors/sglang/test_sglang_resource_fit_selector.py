@@ -6,6 +6,9 @@ from tests.utils.mock import mock_async_session
 
 from tests.utils.model import make_model, new_model, new_model_instance
 from gpustack.policies.candidate_selectors import SGLangResourceFitSelector
+from gpustack.policies.candidate_selectors.base_candidate_selector import (
+    ModelParameters,
+)
 from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
     MemFractionStaticCalculator,
 )
@@ -15,6 +18,8 @@ from gpustack.scheduler import scheduler
 from gpustack.schemas.models import (
     CategoryEnum,
     ComputedResourceClaim,
+    DistributedServerCoordinateModeEnum,
+    DistributedServers,
     ExtendedKVCacheConfig,
     GPUSelector,
     LoraListEntry,
@@ -22,6 +27,8 @@ from gpustack.schemas.models import (
     ModelInstanceSubordinateWorker,
     BackendEnum,
     SourceEnum,
+    SpeculativeAlgorithmEnum,
+    SpeculativeConfig,
 )
 from tests.fixtures.workers.fixtures import (
     linux_mix_1_nvidia_4080_16gx1_rocm_7800_16gx1,
@@ -521,8 +528,178 @@ async def test_manual_schedule_to_2_worker_2_gpu(config):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('selection', ['auto', 'manual'])
+@pytest.mark.parametrize('distributed', [True, False])
+@pytest.mark.parametrize('managed', [False, True])
+async def test_independent_sglang_cross_worker_allocation(
+    config, monkeypatch, selection, distributed, managed
+):
+    import gpustack.policies.candidate_selectors.sglang_resource_fit_selector as module
+
+    workers = [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()]
+    model = new_model(
+        1,
+        'vendor',
+        huggingface_repo_id='org/model',
+        backend='vendor-sglang',
+        distributed_inference_across_workers=distributed,
+        backend_parameters=['--tp=2'] + (['--attn-dp-size=2'] if managed else []),
+        gpu_selector=(
+            GPUSelector(gpu_ids=[f'{w.name}:cuda:0' for w in workers])
+            if selection == 'manual'
+            else None
+        ),
+    )
+    backend_families = {model.backend: BackendEnum.SGLANG}
+    selector = scheduler.build_candidate_selector(
+        config,
+        model,
+        [],
+        resource_view=ResourceView([]),
+        managed_sglang=managed,
+        backend_family=BackendEnum.SGLANG,
+    )
+    assert isinstance(selector, SGLangResourceFitSelector)
+    monkeypatch.setattr(selector, '_init_model_parameters', AsyncMock())
+    monkeypatch.setattr(selector, 'cal_mem_fraction_static', lambda workers: None)
+    monkeypatch.setattr(module, 'estimate_model_vram', AsyncMock(return_value=26 << 30))
+    selector._mem_fraction_static_by_gpu_type = {'cuda': 0.9, '*': 0.9}
+    candidates = await selector.select_candidates(workers)
+    if not distributed and selection != 'manual':
+        assert not candidates
+        return
+
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    assert candidate.gpu_indexes == [0]
+    primary = candidate.worker
+    [follower] = candidate.subordinate_workers
+    assert {primary.id, follower.worker_id} == {worker.id for worker in workers}
+    assert follower.gpu_indexes == [0]
+    assert (candidate.computed_resource_claim.ram or 0) == (
+        module.ROUTER_DEFAULT_MEMORY if managed else 0
+    )
+    instance = new_model_instance(1, 'vendor-mi', model.id)
+    instance.backend = model.backend
+    if managed:
+        instance.distributed_servers = DistributedServers(workloads=[])
+    persist = AsyncMock()
+    monkeypatch.setattr(
+        scheduler, 'ModelInstanceService', lambda _: SimpleNamespace(update=persist)
+    )
+    assert await scheduler.apply_candidate_to_instance(
+        None,
+        model,
+        instance,
+        candidate,
+        admission={instance.id: instance},
+        backend_families=backend_families,
+    )
+    persist.assert_awaited_once_with(instance)
+    assert instance.backend == model.backend
+    assert instance.state == ModelInstanceStateEnum.SCHEDULED
+    assert instance.worker_id == primary.id
+    assert instance.distributed_servers.subordinate_workers == [follower]
+    assert instance.distributed_servers.workloads == ([] if managed else None)
+    assert (
+        instance.distributed_servers.mode
+        == DistributedServerCoordinateModeEnum.INITIALIZE_LATER
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('distributed', [True, False])
+async def test_manual_diffusion_across_workers_reports_single_worker_limit(
+    config, monkeypatch, distributed
+):
+    import gpustack.policies.candidate_selectors.sglang_resource_fit_selector as module
+
+    workers = [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()]
+    model = new_model(
+        1,
+        'diffusion',
+        huggingface_repo_id='Qwen/Qwen-Image',
+        backend=BackendEnum.SGLANG,
+        categories=[CategoryEnum.IMAGE],
+        gpu_selector=GPUSelector(gpu_ids=[f'{w.name}:cuda:0' for w in workers]),
+        distributed_inference_across_workers=distributed,
+    )
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    monkeypatch.setattr(selector, '_init_model_parameters', AsyncMock())
+    monkeypatch.setattr(
+        module, 'estimate_diffusion_model_vram', AsyncMock(return_value=1)
+    )
+
+    assert await selector.select_candidates(workers) == []
+    assert 'SGLang Diffusion' in '\n'.join(selector.get_messages())
+    assert 'one worker' in '\n'.join(selector.get_messages())
+
+
+@pytest.fixture
+def manual_sglang_metadata(monkeypatch):
+    from gpustack.policies.candidate_selectors import base_candidate_selector
+
+    monkeypatch.setattr(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                num_attention_heads=28, max_position_embeddings=32768
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "gpustack.policies.utils.get_model_weight_size", lambda *args: 14 << 30
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options,mode,accepted",
+    [
+        (["--dp-size=2"], "strict", False),
+        (["--tp-size=2", "--dp-size=2"], "strict", False),
+        (["--tp-size=2", "--dp-size=2"], "warn", True),
+        (["--tp-size=2", "--dp-size=2", "--nnodes=2"], "warn", True),
+        (["--tp-size=2", "--attn-dp-size=2"], "strict", True),
+    ],
+)
+async def test_sglang_native_dp_checks_allocated_workers(
+    config, manual_sglang_metadata, options, mode, accepted
+):
+    workers = [linux_nvidia_5_a100_80gx2(), linux_nvidia_6_a100_80gx2()]
+    width = 2 if "--tp-size=2" in options and "--dp-size=2" in options else 1
+    model = new_model(
+        1,
+        "sg",
+        huggingface_repo_id="org/sg",
+        backend=BackendEnum.SGLANG,
+        backend_version="1.0.0",
+        scheduler_validation=mode,
+        backend_parameters=options,
+        gpu_selector=GPUSelector(
+            gpu_ids=[f"{w.name}:cuda:{i}" for w in workers for i in range(width)]
+        ),
+    )
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([]), managed_sglang=True
+    )
+    candidates = await selector.select_candidates(workers)
+    assert bool(candidates) == accepted
+    messages = (
+        candidates[0].validation_warnings if candidates else selector.get_messages()
+    )
+    assert any("--attn-dp-size" in m for m in messages) == ("--dp-size=2" in options)
+    if mode == "warn":
+        assert len(messages) == 1
+
+
+@pytest.mark.asyncio
 async def test_manual_schedule_to_2_worker_4_gpu_select_main_with_most_gpus(
     config,
+    manual_sglang_metadata,
 ):
     """Test manual GPU selection with 2 workers and 4 GPUs, selecting main worker with most GPUs"""
     workers = [
@@ -547,8 +724,138 @@ async def test_manual_schedule_to_2_worker_4_gpu_select_main_with_most_gpus(
         backend_parameters=[],
     )
     m.backend = BackendEnum.SGLANG
-    mis = []
+    selector = SGLangResourceFitSelector(config, m, [], resource_view=ResourceView([]))
+    assert await selector.select_candidates(workers) == []
+    assert "SGLang needs 2 GPUs on each of its 2 nodes." in selector.get_messages()
 
+    # The 3-GPU worker leads the proposed allocation, but its peer cannot
+    # host both local ranks required by the four pipeline stages.
+    expected_candidates = [
+        {
+            "worker_id": 5,
+            "worker_name": "host-4-4080",
+            "gpu_indexes": [0, 1, 2],
+            "is_unified_memory": False,
+            "vram": {
+                0: 12586695262,
+                1: 12586695262,
+                2: 12586695262,
+            },
+            "subordinate_workers": [
+                ModelInstanceSubordinateWorker(
+                    worker_id=2,
+                    worker_ip="192.168.50.3",
+                    total_gpus=1,
+                    gpu_indexes=[0],
+                    computed_resource_claim=ComputedResourceClaim(
+                        vram={0: 19069120020},
+                        vram_utilization=0.733,
+                    ),
+                )
+            ],
+        },
+    ]
+
+    compare_candidates(
+        selector.find_manual_gpu_selection_candidates(workers), expected_candidates
+    )
+
+
+@pytest.mark.asyncio
+async def test_manual_schedule_to_3_workers_4_gpus(
+    config,
+    manual_sglang_metadata,
+):
+    """Test manual GPU selection with 3 workers and 4 GPUs"""
+
+    workers = [
+        linux_nvidia_5_a100_80gx2(),
+        linux_nvidia_6_a100_80gx2(),
+        linux_nvidia_7_a100_80gx2(),
+    ]
+
+    m = new_model(
+        1,
+        "test_name",
+        1,
+        huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct",
+        cpu_offloading=False,
+        gpu_selector=GPUSelector(
+            gpu_ids=[
+                "llm01-A100:cuda:0",
+                "llm01-A100:cuda:1",
+                "llm02-A100:cuda:0",
+                "llm03-A100:cuda:0",
+            ]
+        ),
+        backend_parameters=[],
+    )
+    m.backend = BackendEnum.SGLANG
+    selector = SGLangResourceFitSelector(config, m, [], resource_view=ResourceView([]))
+    assert await selector.select_candidates(workers) == []
+    assert "TP × PP (1 × 4) must be divisible by nnodes (3)." in selector.get_messages()
+
+    # All four GPUs fit the resource claim before the rank check.
+    expected_candidates = [
+        {
+            "worker_id": 8,
+            "worker_name": "llm01-A100",
+            "gpu_indexes": [0, 1],
+            "is_unified_memory": False,
+            "vram": {
+                0: 71124658421,
+                1: 71124658421,
+            },
+            "subordinate_workers": [
+                ModelInstanceSubordinateWorker(
+                    worker_id=9,
+                    worker_ip="192.168.50.11",
+                    total_gpus=1,
+                    gpu_indexes=[0],
+                    computed_resource_claim=ComputedResourceClaim(
+                        vram={0: 71124658421},
+                        vram_utilization=0.828,
+                    ),
+                ),
+                ModelInstanceSubordinateWorker(
+                    worker_id=10,
+                    worker_ip="192.168.50.12",
+                    total_gpus=1,
+                    gpu_indexes=[0],
+                    computed_resource_claim=ComputedResourceClaim(
+                        vram={0: 71124658421},
+                        vram_utilization=0.828,
+                    ),
+                ),
+            ],
+        },
+    ]
+
+    compare_candidates(
+        selector.find_manual_gpu_selection_candidates(workers), expected_candidates
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nodes", [2, 3])
+async def test_manual_schedule_with_equal_gpus_per_worker(
+    config, manual_sglang_metadata, nodes
+):
+    workers = [
+        linux_nvidia_5_a100_80gx2(),
+        linux_nvidia_6_a100_80gx2(),
+        linux_nvidia_7_a100_80gx2(),
+    ][:nodes]
+    gpu_ids = [
+        f"{worker.name}:cuda:{index}" for worker in workers for index in range(2)
+    ]
+    m = make_model(
+        gpus_per_replica=len(gpu_ids),
+        gpu_ids=gpu_ids,
+        backend=BackendEnum.SGLANG,
+        backend_parameters=[],
+        cpu_offloading=False,
+    )
     with (
         patch(
             'gpustack.scheduler.scheduler.BackendFrameworkFilter._has_supported_runners',
@@ -573,133 +880,18 @@ async def test_manual_schedule_to_2_worker_4_gpu_select_main_with_most_gpus(
     ):
 
         candidate, _ = await scheduler.find_candidate(
-            None, config, m, workers, mis, resource_view=ResourceView(mis)
+            None, config, m, workers, [], resource_view=ResourceView([])
         )
 
-        expected_candidates = [
-            {
-                "worker_id": 5,
-                "worker_name": "host-4-4080",
-                "gpu_indexes": [0, 1, 2],
-                "is_unified_memory": False,
-                "vram": {
-                    0: 12586695262,
-                    1: 12586695262,
-                    2: 12586695262,
-                },
-                "subordinate_workers": [
-                    ModelInstanceSubordinateWorker(
-                        worker_id=2,
-                        worker_ip="192.168.50.3",
-                        total_gpus=1,
-                        gpu_indexes=[0],
-                        computed_resource_claim=ComputedResourceClaim(
-                            vram={0: 19069120020},
-                            vram_utilization=0.733,
-                        ),
-                    )
-                ],
-            },
-        ]
-
-        compare_candidates([candidate], expected_candidates)
-
-
-@pytest.mark.asyncio
-async def test_manual_schedule_to_3_workers_4_gpus(
-    config,
-):
-    """Test manual GPU selection with 3 workers and 4 GPUs"""
-
-    def workers():
-        return [
-            linux_nvidia_5_a100_80gx2(),
-            linux_nvidia_6_a100_80gx2(),
-            linux_nvidia_7_a100_80gx2(),
-        ]
-
-    m = new_model(
-        1,
-        "test_name",
-        1,
-        huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct",
-        cpu_offloading=False,
-        gpu_selector=GPUSelector(
-            gpu_ids=[
-                "llm01-A100:cuda:0",
-                "llm01-A100:cuda:1",
-                "llm02-A100:cuda:0",
-                "llm03-A100:cuda:0",
-            ]
-        ),
-        backend_parameters=[],
-    )
-    m.backend = BackendEnum.SGLANG
-    mis = []
-
-    with (
-        patch(
-            'gpustack.scheduler.scheduler.BackendFrameworkFilter._has_supported_runners',
-            return_value=True,
-        ),
-        patch(
-            'gpustack.schemas.workers.Worker.all',
-            return_value=workers(),
-        ),
-        patch(
-            'gpustack.policies.worker_filters.backend_framework_filter.async_session',
-            return_value=mock_async_session(),
-        ),
-        patch(
-            'gpustack.policies.scorers.placement_scorer.async_session',
-            return_value=mock_async_session(),
-        ),
-        patch(
-            'gpustack.policies.scorers.model_file_locality_scorer.async_session',
-            return_value=mock_async_session(),
-        ),
-    ):
-
-        candidate, _ = await scheduler.find_candidate(
-            None, config, m, workers(), mis, resource_view=ResourceView(mis)
-        )
-
-        expected_candidates = [
-            {
-                "worker_id": 8,
-                "worker_name": "llm01-A100",
-                "gpu_indexes": [0, 1],
-                "is_unified_memory": False,
-                "vram": {
-                    0: 71124658421,
-                    1: 71124658421,
-                },
-                "subordinate_workers": [
-                    ModelInstanceSubordinateWorker(
-                        worker_id=9,
-                        worker_ip="192.168.50.11",
-                        total_gpus=1,
-                        gpu_indexes=[0],
-                        computed_resource_claim=ComputedResourceClaim(
-                            vram={0: 71124658421},
-                            vram_utilization=0.828,
-                        ),
-                    ),
-                    ModelInstanceSubordinateWorker(
-                        worker_id=10,
-                        worker_ip="192.168.50.12",
-                        total_gpus=1,
-                        gpu_indexes=[0],
-                        computed_resource_claim=ComputedResourceClaim(
-                            vram={0: 71124658421},
-                            vram_utilization=0.828,
-                        ),
-                    ),
-                ],
-            },
-        ]
-
-        compare_candidates([candidate], expected_candidates)
+    assert candidate is not None
+    assert candidate.gpu_indexes == [0, 1]
+    assert candidate.parallelism == {"tp": 2, "pp": nodes, "dp": 1}
+    followers = candidate.subordinate_workers
+    assert len(followers) == nodes - 1
+    assert all(worker.gpu_indexes == [0, 1] for worker in followers)
+    assert {candidate.worker.id, *(worker.worker_id for worker in followers)} == {
+        worker.id for worker in workers
+    }
 
 
 @pytest.mark.asyncio
@@ -996,7 +1188,7 @@ async def test_auto_schedule_single_work_single_gpu(config):
 
         expect_msg = [
             """- The model requires approximately 75.23 GiB of VRAM.
-- With --mem-fraction-static=0.848, all GPUs combined need to provide at least 88.71 GiB of total VRAM and each GPU needs 84% of allocatable VRAM.
+- With --mem-fraction-static=0.848, all GPUs combined need to provide at least 88.71 GiB of allocatable VRAM and each GPU needs at least 84.8% of its total VRAM allocatable.
 - The current available GPU only has 24.23 GiB allocatable VRAM (100.00%)."""
         ]
         assert resource_fit_selector._messages == expect_msg
@@ -1019,7 +1211,7 @@ async def test_auto_schedule_single_work_single_gpu(config):
             [
                 '- The model requires approximately 26.99 GiB of VRAM.\n'
                 '- With --mem-fraction-static=0.772, all GPUs combined need to provide at '
-                'least 34.96 GiB of total VRAM and each GPU needs 77% of allocatable VRAM.\n'
+                'least 34.96 GiB of allocatable VRAM and each GPU needs at least 77.2% of its total VRAM allocatable.\n'
                 '- Total number of attention heads (25) must be divisible by tensor parallel size (4).'
             ],
         ),
@@ -1036,7 +1228,7 @@ async def test_auto_schedule_single_work_single_gpu(config):
             ),
             [
                 """- The model requires approximately 75.23 GiB of VRAM.
-- With --mem-fraction-static=0.772, all GPUs combined need to provide at least 97.45 GiB of total VRAM and each GPU needs 77% of allocatable VRAM.
+- With --mem-fraction-static=0.772, all GPUs combined need to provide at least 97.45 GiB of allocatable VRAM and each GPU needs at least 77.2% of its total VRAM allocatable.
 - The largest available worker has 63.97 GiB allocatable VRAM, 4/4 of GPUs meet the VRAM utilization ratio, providing 49.38 GiB of allocatable VRAM."""
             ],
         ),
@@ -1054,7 +1246,7 @@ async def test_auto_schedule_single_work_single_gpu(config):
             [
                 '- The model requires approximately 26.99 GiB of VRAM.\n'
                 '- With --mem-fraction-static=0.772, all GPUs combined need to provide at '
-                'least 34.96 GiB of total VRAM and each GPU needs 77% of allocatable VRAM.\n'
+                'least 34.96 GiB of allocatable VRAM and each GPU needs at least 77.2% of its total VRAM allocatable.\n'
                 '- Vocabulary size (10001) must be divisible by tensor parallel size (4).'
             ],
         ),
@@ -1236,7 +1428,7 @@ async def test_auto_schedule_multi_work_multi_gpu(config):
 
         expect_msg = [
             """- The model requires approximately 75.23 GiB of VRAM.
-- With --mem-fraction-static=0.772, all GPUs combined need to provide at least 97.45 GiB of total VRAM and each GPU needs 77% of allocatable VRAM.
+- With --mem-fraction-static=0.772, all GPUs combined need to provide at least 97.45 GiB of allocatable VRAM and each GPU needs at least 77.2% of its total VRAM allocatable.
 - The optimal combination ['host4080', 'host4080-1'] provides 49.38 GiB of allocatable VRAM.
 - Cannot find a suitable worker combination to run the model in distributed mode. If you are confident that the resources are sufficient, you may manually schedule the model by selecting the workers and GPUs."""
         ]
@@ -1647,7 +1839,7 @@ async def test_auto_schedule_extended_kv_cache_ram_ratio(config):
             ),
             [
                 """- The model requires approximately 75.23 GiB of VRAM.
-- With --mem-fraction-static=0.765, all GPUs combined need to provide at least 98.34 GiB of total VRAM and each GPU needs 76% of allocatable VRAM.
+- With --mem-fraction-static=0.765, all GPUs combined need to provide at least 98.34 GiB of allocatable VRAM and each GPU needs at least 76.5% of its total VRAM allocatable.
 - Manual GPU selection resulted in resource overcommit.
 - Selected GPUs have 31.98 GiB allocatable VRAM, 2/2 of GPUs meet the VRAM utilization ratio, providing 24.47 GiB of allocatable VRAM."""
             ],
@@ -1668,7 +1860,7 @@ async def test_auto_schedule_extended_kv_cache_ram_ratio(config):
             ),
             [
                 """- The model requires approximately 75.23 GiB of VRAM.
-- With --mem-fraction-static=0.749, all GPUs combined need to provide at least 100.44 GiB of total VRAM and each GPU needs 74% of allocatable VRAM.
+- With --mem-fraction-static=0.749, all GPUs combined need to provide at least 100.44 GiB of allocatable VRAM and each GPU needs at least 74.9% of its total VRAM allocatable.
 - Manual GPU selection resulted in resource overcommit.
 - Using worker host-4-4080 GPU indexes [0, 1] out of 4 selected devices.
 - Used GPUs provide 31.98 GiB allocatable VRAM, 2/2 of GPUs meet the VRAM utilization ratio, providing 23.96 GiB of allocatable VRAM."""
@@ -1795,7 +1987,7 @@ async def test_lora_vram_claim_in_output_schedule_msg(config):
     mf = max(resource_fit_selector._mem_fraction_static_by_gpu_type.values())
     expect_msg = [
         f"""- The model requires approximately {byte_to_gib(expected_vram)} GiB of VRAM.
-- With --mem-fraction-static={mf}, all GPUs combined need to provide at least {byte_to_gib(int(expected_vram / mf))} GiB of total VRAM and each GPU needs {int(mf * 100)}% of allocatable VRAM.
+- With --mem-fraction-static={mf}, all GPUs combined need to provide at least {byte_to_gib(int(expected_vram / mf))} GiB of allocatable VRAM and each GPU needs at least {round(mf * 100, 1):g}% of its total VRAM allocatable.
 - The largest available worker has 63.97 GiB allocatable VRAM, 4/4 of GPUs meet the VRAM utilization ratio, providing 49.38 GiB of allocatable VRAM."""
     ]
     assert resource_fit_selector._messages == expect_msg
@@ -2208,10 +2400,10 @@ async def test_sglang_selector_adds_smg_ram_only_with_managed_context(
         backend='SGLang',
         backend_parameters=['--dp=4'],
     )
-    worker = linux_nvidia_1_4090_24gx1()
+    worker = linux_nvidia_4_4080_16gx4()
     candidate = ModelInstanceScheduleCandidate(
         worker=worker,
-        gpu_indexes=[0],
+        gpu_indexes=[0, 1, 2, 3],
         computed_resource_claim=ComputedResourceClaim(ram=3 * 1024**3),
     )
     selector = SGLangResourceFitSelector(
@@ -2282,3 +2474,256 @@ def test_sglang_scheduler_uses_the_last_dp_alias():
         1,
         ['dp'],
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("category", [CategoryEnum.IMAGE, CategoryEnum.VIDEO])
+async def test_media_category_uses_component_weights_and_single_worker(
+    config, category
+):
+    model = new_model(
+        1,
+        "media",
+        huggingface_repo_id="Qwen/Qwen-Image",
+        backend=BackendEnum.SGLANG,
+        categories=[category],
+    )
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    candidates = await selector.select_candidates([linux_nvidia_5_a100_80gx2()])
+    assert len(candidates) == 2
+    assert all(
+        sum(candidate.computed_resource_claim.vram.values()) == 57699249390
+        for candidate in candidates
+    )
+    assert all(not candidate.subordinate_workers for candidate in candidates)
+    assert selector.should_skip_candidate_func(
+        selector.find_multi_worker_multi_gpu_candidates
+    )
+
+
+def test_sglang_distributed_limit_message_uses_family_name(config):
+    from gpustack.schemas.models import (
+        DistributedServers,
+        ModelInstance,
+        ModelInstanceStateEnum,
+        ModelInstanceSubordinateWorker,
+    )
+
+    worker = linux_nvidia_5_a100_80gx2()
+    existing_model = new_model(
+        2,
+        "existing-sglang",
+        huggingface_repo_id="org/model",
+        backend="vendor-sglang",
+    )
+    existing_model.owner_principal_id = 7
+    existing_instance = ModelInstance(
+        id=20,
+        name="existing-sglang-inst",
+        model_id=2,
+        model_name="existing-sglang",
+        worker_id=worker.id,
+        state=ModelInstanceStateEnum.RUNNING,
+        backend="vendor-sglang",
+        distributed_servers=DistributedServers(
+            subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=99)]
+        ),
+    )
+    existing_instance.model = existing_model
+    model = new_model(
+        1,
+        "target-sglang",
+        huggingface_repo_id="org/model",
+        backend="vendor-sglang",
+    )
+    selector = SGLangResourceFitSelector(
+        config,
+        model,
+        [existing_instance],
+        resource_view=ResourceView([existing_instance]),
+        backend_family=BackendEnum.SGLANG,
+        families_by_owner={7: {"vendor-sglang": BackendEnum.SGLANG}},
+    )
+
+    assert selector._validate_distributed_limit_per_worker(worker) is False
+    assert (
+        f"Each worker can run only one distributed SGLang instance. Worker '{worker.name}' already has 'existing-sglang-inst'."
+        in selector.get_messages()[0]
+    )
+
+
+def test_sglang_selector_ignores_count_only_gpu_selector_without_gpu_ids():
+    worker = linux_nvidia_4_4080_16gx4()
+    model = new_model(
+        1,
+        "count-only-sglang",
+        huggingface_repo_id="org/model",
+        backend=BackendEnum.SGLANG,
+        gpu_selector=GPUSelector(gpu_ids=None, gpus_per_replica=4),
+    )
+    calculator = MemFractionStaticCalculator(
+        model=model,
+        resource_view=ResourceView([]),
+        model_params=ModelParameters(),
+        gpu_type="cuda",
+        selected_gpu_indexes_by_gpu_type_and_worker={},
+    )
+
+    assert calculator._get_min_gpu_sum([worker]) > 0
+    assert calculator._get_max_tp_size() == 1
+
+
+@pytest.mark.parametrize(
+    ("backend_parameters", "speculative_config", "expected_pp"),
+    [
+        (
+            [
+                "--tp-size=4",
+                "--pp-size=2",
+                "--speculative-algorithm=EAGLE",
+                "--disable-overlap-schedule",
+            ],
+            None,
+            2,
+        ),
+        (
+            ["--tp-size=4", "--pp-size=2", "--disable-overlap-schedule"],
+            SpeculativeConfig(enabled=True, algorithm=SpeculativeAlgorithmEnum.MTP),
+            2,
+        ),
+        (
+            ["--tp-size=4", "--pp-size=2", "--enable-mixed-chunk=true"],
+            None,
+            2,
+        ),
+        (
+            [
+                "--tp-size=4",
+                "--speculative-algorithm=EAGLE",
+                "--enable-mixed-chunk=true",
+            ],
+            None,
+            1,
+        ),
+    ],
+)
+def test_sglang_selector_delegates_engine_feature_compatibility(
+    config, backend_parameters, speculative_config, expected_pp
+):
+    model = new_model(
+        1,
+        "sglang-pp-spec",
+        huggingface_repo_id="org/model",
+        backend=BackendEnum.SGLANG,
+        backend_parameters=backend_parameters,
+    )
+    model.speculative_config = speculative_config
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    selector._model_params = ModelParameters(num_attention_heads=32)
+
+    selector._validate_and_set_arguments()
+
+    assert selector._tp_size == 4
+    assert selector._pp_size == expected_pp
+
+
+@pytest.mark.parametrize(
+    (
+        "backend_parameters",
+        "speculative_config",
+        "expected_algorithm",
+        "expected_extra_reserved_gib",
+    ),
+    [
+        (
+            None,
+            SpeculativeConfig(enabled=True, algorithm=SpeculativeAlgorithmEnum.MTP),
+            "EAGLE",
+            2,
+        ),
+        (
+            None,
+            SpeculativeConfig(enabled=True, algorithm=SpeculativeAlgorithmEnum.EAGLE3),
+            "EAGLE3",
+            2,
+        ),
+        (
+            None,
+            SpeculativeConfig(enabled=True, algorithm=SpeculativeAlgorithmEnum.NGRAM),
+            "NGRAM",
+            0,
+        ),
+        (
+            None,
+            SpeculativeConfig(enabled=False, algorithm=SpeculativeAlgorithmEnum.MTP),
+            None,
+            0,
+        ),
+        (
+            ["--speculative-algorithm=eagle"],
+            None,
+            "EAGLE",
+            2,
+        ),
+        (
+            [],
+            SpeculativeConfig(enabled=True, algorithm="dflash"),
+            "DFLASH",
+            2,
+        ),
+        (
+            ["--speculative-algorithm=standalone"],
+            None,
+            "STANDALONE",
+            6,
+        ),
+        (
+            ["--speculative-algorithm=ngram"],
+            SpeculativeConfig(enabled=True, algorithm=SpeculativeAlgorithmEnum.MTP),
+            "NGRAM",
+            0,
+        ),
+        (
+            ["--speculative-algorithm=NGRAM", "--speculative-algorithm=EAGLE"],
+            None,
+            "EAGLE",
+            2,
+        ),
+    ],
+)
+def test_sglang_mem_fraction_static_speculative_algorithm(
+    backend_parameters,
+    speculative_config,
+    expected_algorithm,
+    expected_extra_reserved_gib,
+):
+    gpu_gib = 80
+    worker = _worker_with("cuda", "NVIDIA", gpu_gib * 1024**3)
+    baseline_model = new_model(
+        1,
+        "sglang-base",
+        huggingface_repo_id="org/model",
+        backend=BackendEnum.SGLANG,
+    )
+    baseline_fraction = _calculator(baseline_model)._cal_mem_fraction_static([worker])
+
+    model = new_model(
+        1,
+        "sglang-spec",
+        huggingface_repo_id="org/model",
+        backend=BackendEnum.SGLANG,
+        backend_parameters=backend_parameters,
+    )
+    model.speculative_config = speculative_config
+    calculator = _calculator(model)
+
+    assert calculator._speculative_algorithm == expected_algorithm
+    fraction = calculator._cal_mem_fraction_static([worker])
+    expected_fraction = round(
+        baseline_fraction - expected_extra_reserved_gib / gpu_gib, 3
+    )
+    assert fraction == expected_fraction

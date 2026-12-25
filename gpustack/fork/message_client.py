@@ -1,4 +1,4 @@
-"""Worker receive loop with per-link instance task cleanup."""
+"""Worker receive loop for the v2.3.1 image overlay only."""
 
 import asyncio
 import logging

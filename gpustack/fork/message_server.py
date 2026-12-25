@@ -1,4 +1,4 @@
-"""Server link lifecycle for ComputeMaster instance SSH and WebShell."""
+"""Server link lifecycle for the v2.3.1 image overlay only."""
 
 import asyncio
 import logging

@@ -1,7 +1,14 @@
 import fnmatch
+import hashlib
 import logging
 import modelscope
 import os
+from pathlib import Path, PurePosixPath
+from posixpath import commonpath
+import re
+import shutil
+import stat
+from tempfile import TemporaryDirectory
 from typing import Callable, List, Optional, Union
 from packaging.version import Version
 from tqdm.contrib.concurrent import thread_map
@@ -9,20 +16,35 @@ from tqdm.contrib.concurrent import thread_map
 from huggingface_hub import HfApi, hf_hub_download
 from huggingface_hub.utils import tqdm as hf_tqdm
 from modelscope.hub.api import HubApi
+from modelscope.hub.file_download import model_file_download
 from modelscope.hub.snapshot_download import (
     snapshot_download as modelscope_snapshot_download,
 )
 from modelscope.hub.utils.utils import model_id_to_group_owner_name
+from modelscope.utils.constant import DEFAULT_MODEL_REVISION
 
+from gpustack.schemas.model_files import (
+    TOKENIZER_ONLY_SOURCE_INDEX_PREFIX,
+    ModelFile,
+)
 from gpustack.schemas.models import Model, ModelSource, SourceEnum, get_mmproj_filename
 from gpustack.utils import file
 from gpustack.utils.hub import (
+    is_mmproj_repo_path,
     match_hugging_face_files,
     match_model_scope_file_paths,
     select_most_suitable_extra_file,
     FileEntry,
 )
 from gpustack.utils.locks import HeartbeatSoftFileLock
+from gpustack.utils.model_tokenizer import (
+    MAX_TOKENIZER_BYTES,
+    REQUIRED_TOKENIZER_FILES,
+    TOKENIZER_CACHE_SUBDIR,
+    TOKENIZER_FILES,
+    TokenizerAssetError,
+    read_tokenizer_files,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +97,236 @@ def download_model(
         return file.get_sharded_file_paths(model.local_path)
 
 
+def _tokenizer_cache_path(model: ModelFile, cache_dir: str) -> Path:
+    key = (model.source_index or '').removeprefix(TOKENIZER_ONLY_SOURCE_INDEX_PREFIX)
+    if (
+        model.id is None
+        or not model.tokenizer_only
+        or not re.fullmatch(r'[0-9a-f]{64}', key)
+    ):
+        raise TokenizerAssetError('Invalid Router tokenizer cache key')
+    root = Path(cache_dir) / TOKENIZER_CACHE_SUBDIR
+    if root.is_symlink():
+        raise TokenizerAssetError(
+            'Router tokenizer cache directory cannot be a symlink'
+        )
+    # A delayed delete must only remove the files owned by the deleted record.
+    return root / f'{key}-{model.id}'
+
+
+def _tokenizer_cache_lock(path: Path, model: ModelFile) -> HeartbeatSoftFileLock:
+    return HeartbeatSoftFileLock(
+        str(path.with_name(f'.{path.name}.lock')), owner_worker_id=model.worker_id
+    )
+
+
+def _remove_tokenizer_cache(path: Path) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(info.st_mode):
+        path.chmod(0o700)
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def _tokenizer_staging_prefix(path: Path) -> str:
+    return f'.{path.name}.staging-'
+
+
+def _clean_tokenizer_staging(path: Path) -> None:
+    for directory in path.parent.glob(f'{_tokenizer_staging_prefix(path)}*'):
+        _remove_tokenizer_cache(directory)
+
+
+def delete_tokenizer_cache(model: ModelFile, cache_dir: str) -> None:
+    """Remove only this ModelFile's private cache and never follow a symlink."""
+    path = _tokenizer_cache_path(model, cache_dir)
+    if path.parent.exists():
+        with _tokenizer_cache_lock(path, model):
+            _remove_tokenizer_cache(path)
+            _clean_tokenizer_staging(path)
+
+
+def _repo_file_path(name: Optional[str]) -> Optional[PurePosixPath]:
+    if not isinstance(name, str) or not name or '\\' in name or '\0' in name:
+        return None
+    if any(part in ('', '.', '..') or ':' in part for part in name.split('/')):
+        return None
+    return PurePosixPath(name)
+
+
+def _select_tokenizer_files(
+    files: List[FileEntry], model_filename: Optional[str]
+) -> tuple[PurePosixPath, dict[PurePosixPath, FileEntry]]:
+    entries = {
+        path: entry
+        for entry in files
+        if (entry.file_type or '').lower() not in ('directory', 'dir', 'tree')
+        if (path := _repo_file_path(entry.rfilename)) is not None
+    }
+    directory = PurePosixPath('.')
+    if model_filename:
+        parents = [
+            path.parent
+            for path in entries
+            if fnmatch.fnmatchcase(path.as_posix(), model_filename)
+        ]
+        if not parents:
+            raise TokenizerAssetError('No repository file matches the model filename')
+        directory = PurePosixPath(commonpath(parents))
+
+    for candidate in (directory, *directory.parents):
+        if all(candidate / name in entries for name in REQUIRED_TOKENIZER_FILES):
+            selected = {
+                candidate / name: entries[candidate / name]
+                for name in TOKENIZER_FILES
+                if candidate / name in entries
+            }
+            if (
+                sum(entry.size for entry in selected.values() if entry.size is not None)
+                > MAX_TOKENIZER_BYTES
+            ):
+                raise TokenizerAssetError(
+                    'Router tokenizer assets exceed the supported file limits'
+                )
+            return candidate, selected
+    raise TokenizerAssetError(
+        'The model repository must contain tokenizer.json and tokenizer_config.json'
+    )
+
+
+def _matches_tokenizer_entry(content: bytes, entry: FileEntry) -> bool:
+    if entry.size is not None and len(content) != entry.size:
+        return False
+    if (
+        entry.sha256
+        and hashlib.sha256(content).hexdigest().lower() != entry.sha256.lower()
+    ):
+        return False
+    return True
+
+
+def _fetch_remote_tokenizer(
+    model: ModelFile,
+    target: Path,
+    token: Optional[str],
+    cancel_check: Callable[[], None],
+) -> dict[str, bytes]:
+    if model.source == SourceEnum.HUGGING_FACE:
+        repo_id = model.huggingface_repo_id
+        info = HfApi(token=token).repo_info(repo_id, files_metadata=True)
+        files = [FileEntry(item.rfilename, item.size) for item in (info.siblings or [])]
+        directory, selected = _select_tokenizer_files(files, model.huggingface_filename)
+
+        def fetch(name: str):
+            return hf_hub_download(
+                repo_id=repo_id,
+                filename=name,
+                revision=info.sha,
+                token=token,
+                local_dir=target,
+            )
+
+    elif model.source == SourceEnum.MODEL_SCOPE:
+        files = ModelScopeDownloader.get_model_file_info(model)
+        directory, selected = _select_tokenizer_files(
+            files, model.model_scope_file_path
+        )
+
+        def fetch(name: str):
+            return model_file_download(
+                model_id=model.model_scope_model_id,
+                file_path=name,
+                revision=DEFAULT_MODEL_REVISION,
+                local_dir=str(target),
+            )
+
+    else:
+        raise TokenizerAssetError(
+            'Tokenizer-only downloads require a remote model source'
+        )
+
+    target.mkdir(mode=0o700)
+    expected_target = target.resolve()
+    expected_directory = expected_target / directory
+    for path in selected:
+        cancel_check()
+        fetched = fetch(path.as_posix())
+        if (
+            fetched is None
+            or Path(fetched).name != path.name
+            or Path(fetched).resolve() != expected_target / path
+        ):
+            raise TokenizerAssetError(
+                'The tokenizer asset was not downloaded into staging'
+            )
+    source = target / directory
+    if source.resolve() != expected_directory:
+        raise TokenizerAssetError(
+            'The tokenizer directory was not downloaded into staging'
+        )
+    contents = read_tokenizer_files(source, router='Router')
+    if any(
+        path.name not in contents
+        or not _matches_tokenizer_entry(contents[path.name], entry)
+        for path, entry in selected.items()
+    ):
+        raise TokenizerAssetError(
+            'A downloaded tokenizer asset differs from its repository metadata'
+        )
+    return {path.name: contents[path.name] for path in selected}
+
+
+def download_tokenizer(
+    model: ModelFile,
+    cache_dir: str,
+    huggingface_token: Optional[str],
+    cancel_check: Callable[[], None],
+) -> tuple[Path, int]:
+    """Download a bounded tokenizer snapshot and publish it with one atomic rename."""
+    path = _tokenizer_cache_path(model, cache_dir)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with _tokenizer_cache_lock(path, model):
+        cancel_check()
+        _clean_tokenizer_staging(path)
+        if path.is_dir() and not path.is_symlink():
+            try:
+                contents = read_tokenizer_files(path, router='Router')
+            except TokenizerAssetError:
+                pass
+            else:
+                if {item.name for item in path.iterdir()} == contents.keys():
+                    # Reseal a reused snapshot; the Router reads it as UID 1000.
+                    for name in contents:
+                        (path / name).chmod(0o444)
+                    path.chmod(0o555)
+                    return path, sum(map(len, contents.values()))
+        _remove_tokenizer_cache(path)
+        with TemporaryDirectory(
+            prefix=_tokenizer_staging_prefix(path), dir=path.parent
+        ) as work_dir:
+            staging = Path(work_dir)
+            contents = _fetch_remote_tokenizer(
+                model, staging / 'download', huggingface_token, cancel_check
+            )
+        # A sibling rename keeps the read-only directory sealed during publish.
+        with TemporaryDirectory(
+            prefix=_tokenizer_staging_prefix(path), dir=path.parent
+        ) as ready_dir:
+            ready = Path(ready_dir)
+            for name, content in contents.items():
+                asset = ready / name
+                asset.write_bytes(content)
+                asset.chmod(0o444)
+            cancel_check()
+            ready.chmod(0o555)
+            ready.rename(path)
+        return path, sum(map(len, contents.values()))
+
+
 def get_model_file_info(
     model: Model,
     huggingface_token: Optional[str] = None,
@@ -102,28 +354,41 @@ def get_model_file_info(
 def select_model_scope_file_info(
     files: List[FileEntry], model: ModelSource
 ) -> List[FileEntry]:
-    """Select the ModelScope files used for size, progress, and download."""
+    """Select the ModelScope files used for size, progress, and download.
+
+    Main files come first and the mmproj extra file is appended last, so
+    downstream consumers that take the first entry (e.g. resolved_path)
+    always see a main-model file."""
     by_path = {
         file.rfilename: file
         for file in files
         if file.rfilename and file.file_type != 'tree'
     }
     if not model.model_scope_file_path:
-        return [by_path[path] for path in sorted(by_path)]
+        main_paths = [p for p in sorted(by_path) if not is_mmproj_repo_path(p)]
+        extra_paths = [p for p in sorted(by_path) if is_mmproj_repo_path(p)]
+        return [by_path[p] for p in main_paths + extra_paths]
 
     selected = {
         path for path in by_path if fnmatch.fnmatch(path, model.model_scope_file_path)
     }
     if not selected:
         return []
+
+    def _partition(paths: List[str]) -> List[str]:
+        return sorted(p for p in paths if not is_mmproj_repo_path(p)) + sorted(
+            p for p in paths if is_mmproj_repo_path(p)
+        )
+
     extra_pattern = get_mmproj_filename(model)
     if extra_pattern:
         extra = select_most_suitable_extra_file(
             [path for path in by_path if fnmatch.fnmatch(path, extra_pattern)]
         )
         if extra:
-            selected.add(extra)
-    return [by_path[path] for path in sorted(selected)]
+            selected.discard(extra)
+            return [by_path[p] for p in _partition(list(selected))] + [by_path[extra]]
+    return [by_path[p] for p in _partition(list(selected))]
 
 
 class HfDownloader:
@@ -134,7 +399,7 @@ class HfDownloader:
 
         api = HfApi(token=token)
         repo_info = api.repo_info(model.huggingface_repo_id, files_metadata=True)
-        file_list = [FileEntry(f.rfilename, f.size) for f in repo_info.siblings]
+        file_list = [FileEntry(f.rfilename, f.size) for f in (repo_info.siblings or [])]
         return file_list
 
     @classmethod
@@ -295,7 +560,15 @@ class HfDownloader:
         )
 
         logger.info(f"Downloaded model {repo_id}/{filename}")
-        return sorted(downloaded_files)
+        # thread_map preserves the matching_files order. Keep main weights
+        # ahead of mmproj files so downstream first-entry consumers
+        # (resolved_path) always see a main-model file, even when the user
+        # pattern matched the projector too.
+        paths_by_file = dict(zip(matching_files, downloaded_files))
+        ordered_files = [f for f in matching_files if not is_mmproj_repo_path(f)] + [
+            f for f in matching_files if is_mmproj_repo_path(f)
+        ]
+        return [paths_by_file[f] for f in ordered_files]
 
     def __call__(self):
         return self.download()

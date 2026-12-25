@@ -1,10 +1,12 @@
 """Exercise the image's Python installer against an isolated base package."""
 
-import ast
 import runpy
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from starlette.routing import Match
@@ -20,31 +22,20 @@ BASE_ROUTES = (
     "api_router.add_api_route('/release-only', lambda: None)\n"
 )
 
+# The v2.3.1 hook is fixed to the release signature. The source build
+# has its own cross-replica release and must never be patched a second time.
+BASE_WORKERS = """from __future__ import annotations
 
-def _delete_handler(path):
-    tree = ast.parse(path.read_text())
-    return next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "delete_worker"
-    )
-
-
-def _base_workers():
-    # Reconstruct the clean hook sites while retaining the route's real body.
-    path = Path(__file__).resolve().parents[2] / "gpustack/routes/workers.py"
-    node = _delete_handler(path)
-    lines = path.read_text().splitlines()
-    body = lines[node.body[0].lineno - 1 : node.end_lineno]
-    return (
-        "async def delete_worker(ctx: TenantContextDep, session: SessionDep, id: int):\n"
-        + "\n".join(
-            line
-            for line in body
-            if "release_worker_tunnel" not in line and "worker_uuid =" not in line
-        )
-        + "\n"
-    )
+async def delete_worker(ctx: TenantContextDep, session: SessionDep, id: int):
+    worker = await Worker.one_by_id(session, id)
+    try:
+        soft = worker.external_id is not None
+        await WorkerService(session).delete(worker, soft=soft)
+    except ConflictException:
+        raise
+    except Exception as e:
+        raise InternalServerErrorException(message=f"Failed to delete worker: {e}")
+"""
 
 
 @pytest.fixture
@@ -54,7 +45,7 @@ def package(tmp_path):
         (package / name).mkdir(parents=True)
     (package / "__init__.py").write_text('__version__ = "v2.3.1"\n')
     (package / "routes/routes.py").write_text(BASE_ROUTES)
-    (package / "routes/workers.py").write_text(_base_workers())
+    (package / "routes/workers.py").write_text(BASE_WORKERS)
     for path, (module, name) in HOOKS.items():
         (package / path).write_text(
             f"from gpustack.websocket_proxy.{module} import {name}\n"
@@ -110,13 +101,34 @@ def test_overlay_rejects_changed_hooks_before_writing(package, path, copies):
     assert before == {p: p.read_bytes() for p in package.rglob("*.py")}
 
 
-def test_image_and_source_use_the_same_delete_logic(package):
+@pytest.mark.asyncio
+async def test_overlay_releases_captured_uuid_only_after_delete(package):
     install(package)
-    source = Path(__file__).resolve().parents[2] / "gpustack/routes/workers.py"
-    actual = _delete_handler(package / "routes/workers.py")
-    expected = _delete_handler(source)
-    expected.decorator_list = []
-    assert ast.dump(actual) == ast.dump(expected)
+    uid = uuid4()
+    worker = NS(worker_uuid=str(uid), external_id=None)
+    handler = NS(release_client=AsyncMock())
+    request = NS(app=NS(state=NS(message_server_handler=handler)))
+
+    async def remove(row, soft):
+        assert not soft
+        handler.release_client.assert_not_awaited()
+        row.worker_uuid = None
+
+    service = NS(delete=AsyncMock(side_effect=RuntimeError("busy")))
+    delete = runpy.run_path(
+        str(package / "routes/workers.py"),
+        init_globals={
+            "Worker": NS(one_by_id=AsyncMock(return_value=worker)),
+            "WorkerService": lambda session: service,
+            "ConflictException": RuntimeError,
+        },
+    )["delete_worker"]
+    with pytest.raises(RuntimeError, match="busy"):
+        await delete(None, None, 1, request=request)
+    handler.release_client.assert_not_awaited()
+    service.delete.side_effect = remove
+    await delete(None, None, 1, request=request)
+    handler.release_client.assert_awaited_once_with(uid)
 
 
 def test_overlay_checks_worker_hook_before_copying_modules(package):

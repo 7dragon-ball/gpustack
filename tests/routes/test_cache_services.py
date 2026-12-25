@@ -7,7 +7,9 @@ the user-facing immutability of identity
 fields on update, and the instance-delete / log-proxy endpoints.
 """
 
+import json
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Optional
@@ -17,6 +19,7 @@ import pytest
 
 from gpustack_runner import list_runners
 
+from gpustack.server.bus import Event, EventType
 from gpustack.schemas.cache_providers import with_runner_versions
 from gpustack.server.cache_provider_catalog import asset_providers
 from gpustack.api.exceptions import (
@@ -382,6 +385,199 @@ async def test_create_stores_the_version_an_omitted_one_resolved_to(monkeypatch)
     )
 
     assert created.provider_version == "v1"
+
+
+def _runtime_split_provider(*, mixed_topology: bool = False) -> CacheProvider:
+    from gpustack.schemas.cache_providers import CacheProviderComponent
+
+    components = (
+        {
+            "coordinator": CacheProviderComponent(
+                enabled_by="enable_p2p", gpu_access=False
+            ),
+            "server": CacheProviderComponent(topology="per_node", attach_endpoint=True),
+        }
+        if mixed_topology
+        else {}
+    )
+    fields = [CacheProviderField(name="ram_size", type="number", required=True)]
+    if mixed_topology:
+        fields.append(
+            CacheProviderField(name="enable_p2p", type="boolean", default=False)
+        )
+    return CacheProvider(
+        name="LMCache",
+        topology="per_node",
+        attach_locality="node_local",
+        runner_dependency="lmcache",
+        default_version="0.5.9",
+        components=components,
+        versions={
+            "0.5.7": CacheProviderVersionConfig(
+                runtime_images={
+                    "cuda": {"13.2": "gpustack/runner:cuda13.2-vllm0.35.0"},
+                    "cpu": {"13.2": "gpustack/runner:cuda13.2-vllm0.35.0"},
+                }
+            ),
+            "0.5.9": CacheProviderVersionConfig(
+                runtime_images={
+                    "cann-910b": {"9.3": "gpustack/runner:cann9.3-910b-vllm0.34.0"},
+                    "cann-a3": {"9.3": "gpustack/runner:cann9.3-a3-vllm0.34.0"},
+                }
+            ),
+        },
+        fields=fields,
+    )
+
+
+def _runtime_worker(worker_id: int, devices):
+    return SimpleNamespace(
+        id=worker_id,
+        name=f"w{worker_id}",
+        deleted_at=None,
+        cluster_id=1,
+        labels={},
+        system_reserved=None,
+        status=SimpleNamespace(
+            gpu_devices=devices,
+            memory=SimpleNamespace(total=64 * 1024**3),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "devices,requested_version,expected_version",
+    [
+        ([SimpleNamespace(type="cuda", arch_family=None)], None, "0.5.7"),
+        ([SimpleNamespace(type="cann", arch_family="Ascend910B2")], None, "0.5.9"),
+        ([SimpleNamespace(type="cann", arch_family="Ascend910_9392")], None, "0.5.9"),
+        (
+            [
+                SimpleNamespace(type="cann", arch_family="Ascend950"),
+                SimpleNamespace(type="cann", arch_family="Ascend910B2"),
+            ],
+            None,
+            "0.5.9",
+        ),
+        ([], None, "0.5.7"),
+        (None, None, None),
+        (None, "", None),
+    ],
+)
+async def test_create_resolves_omitted_version_per_cluster_runtime(
+    monkeypatch, devices, requested_version, expected_version
+):
+    """When a provider's accelerator families sit on different package
+    versions, omitting provider_version pins the newest version compatible
+    with the target cluster's reported workers and defers pinning while
+    worker GPU inventory is still unreported."""
+    cluster_worker = _runtime_worker(5, devices)
+    _patch_create_prereqs(monkeypatch, worker=cluster_worker)
+    _patch_provider(monkeypatch, _runtime_split_provider())
+    monkeypatch.setattr(
+        cache_services_route.Worker,
+        "all_by_fields",
+        AsyncMock(return_value=[cluster_worker]),
+    )
+    monkeypatch.setattr(
+        cache_services_route.CacheService,
+        "create",
+        AsyncMock(side_effect=lambda session, source: SimpleNamespace(**source)),
+    )
+
+    created = await cache_services_route.create_cache_service(
+        session=MagicMock(),
+        ctx=_user_ctx(),
+        cache_service_in=_managed_create(
+            worker_id=None, provider_version=requested_version
+        ),
+    )
+
+    assert created.provider_version == expected_version
+
+
+@pytest.mark.asyncio
+async def test_create_mixed_topology_retains_per_node_workers_with_worker_id(
+    monkeypatch,
+):
+    """Pinning a replicas component via worker_id does not restrict enabled
+    per_node components, so version resolution still inspects every matching
+    worker in the cluster."""
+    cpu_worker = _runtime_worker(5, [])
+    ascend_worker = _runtime_worker(
+        6, [SimpleNamespace(type="cann", arch_family="Ascend910B2")]
+    )
+    _patch_create_prereqs(monkeypatch, worker=cpu_worker)
+    _patch_provider(monkeypatch, _runtime_split_provider(mixed_topology=True))
+    monkeypatch.setattr(
+        cache_services_route.Worker,
+        "all_by_fields",
+        AsyncMock(return_value=[cpu_worker, ascend_worker]),
+    )
+    monkeypatch.setattr(
+        cache_services_route.CacheService,
+        "create",
+        AsyncMock(side_effect=lambda session, source: SimpleNamespace(**source)),
+    )
+
+    created = await cache_services_route.create_cache_service(
+        session=MagicMock(),
+        ctx=_user_ctx(),
+        cache_service_in=_managed_create(worker_id=cpu_worker.id),
+    )
+
+    assert created.provider_version == "0.5.9"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "devices,requested_version,accepted",
+    [
+        ([SimpleNamespace(type="cuda", arch_family=None)], "0.5.9", False),
+        ([SimpleNamespace(type="cuda", arch_family=None)], "0.5.7", True),
+        ([SimpleNamespace(type="cann", arch_family="Ascend910B2")], "0.5.7", False),
+        ([SimpleNamespace(type="cann", arch_family="Ascend910B2")], "0.5.9", True),
+        ([SimpleNamespace(type="cann", arch_family="Ascend950")], None, False),
+        (None, "0.5.9", True),
+    ],
+)
+async def test_create_rejects_version_incompatible_with_target_workers(
+    monkeypatch, devices, requested_version, accepted
+):
+    """A catalog version whose runtime_images covers none of the target
+    workers' reported runtimes is rejected at creation time rather than
+    failing on every worker at startup."""
+    cluster_worker = _runtime_worker(5, devices)
+    _patch_create_prereqs(monkeypatch, worker=cluster_worker)
+    _patch_provider(monkeypatch, _runtime_split_provider())
+    monkeypatch.setattr(
+        cache_services_route.Worker,
+        "all_by_fields",
+        AsyncMock(return_value=[cluster_worker]),
+    )
+    monkeypatch.setattr(
+        cache_services_route.CacheService,
+        "create",
+        AsyncMock(side_effect=lambda session, source: SimpleNamespace(**source)),
+    )
+
+    payload = _managed_create(worker_id=None, provider_version=requested_version)
+    if accepted:
+        created = await cache_services_route.create_cache_service(
+            session=MagicMock(),
+            ctx=_user_ctx(),
+            cache_service_in=payload,
+        )
+        assert created.provider_version == requested_version
+    else:
+        with pytest.raises(BadRequestException) as exc_info:
+            await cache_services_route.create_cache_service(
+                session=MagicMock(),
+                ctx=_user_ctx(),
+                cache_service_in=payload,
+            )
+        assert "has no compatible image" in exc_info.value.message
 
 
 @pytest.mark.asyncio
@@ -2057,15 +2253,97 @@ async def test_a_streamed_row_is_redacted_against_its_own_provider(monkeypatch):
     await cache_services_route.get_cache_services(
         ctx=_user_ctx(), params=SimpleNamespace(watch=True, page=1, perPage=10)
     )
-    event = SimpleNamespace(data=_secretful_service())
+    event = Event(type=EventType.DELETED, data=_secretful_service())
 
     await captured["event_transform"](event)
+
+    removed = Event(type=EventType.DELETED, data={"id": 9})
+    await captured["event_transform"](removed)
+    assert removed.data == {"id": 9}
 
     assert seen == ["LMCache"]
     assert (
         event.data.config.l2_storages[0].params["password"]
         == cache_services_route.SECRET_PLACEHOLDER
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("catalog_available", [True, False])
+@pytest.mark.parametrize("admin", [True, False])
+async def test_user_watch_exposes_only_public_non_config_history(
+    monkeypatch, catalog_available, admin
+):
+    row = cache_services_route.CacheService.model_validate(
+        _secretful_service().model_dump()
+    )
+    monkeypatch.setitem(
+        cache_services_route.CacheServicePublic.model_fields,
+        "excluded_column",
+        SimpleNamespace(exclude=True),
+    )
+    history = {
+        "config": ({"credential": "retired-test-value"}, row.config),
+        "internal_column": ("private-before", "private-after"),
+        "excluded_column": ("before", "after"),
+        "state": ("pending", "running"),
+    }
+
+    async def subscribe(**kwargs):
+        yield Event(type=EventType.UPDATED, data=row, changed_fields=history)
+
+    lookup = AsyncMock(return_value=_provider_with_l2())
+    if not catalog_available:
+        lookup.side_effect = RuntimeError("catalog unavailable")
+    monkeypatch.setattr(cache_services_route, "get_cache_provider", lookup)
+    monkeypatch.setattr(cache_services_route, "async_session", MagicMock())
+    monkeypatch.setattr(cache_services_route.CacheService, "subscribe", subscribe)
+    ctx = replace(_user_ctx(), is_platform_admin=admin)
+    response = await cache_services_route.get_cache_services(
+        ctx=ctx, params=SimpleNamespace(watch=True, page=1, perPage=10)
+    )
+    (frame,) = [json.loads(frame) async for frame in response.body_iterator]
+
+    assert frame["changed_fields"] == {"state": ["pending", "running"]}
+    params = frame["data"]["config"]["l2_storages"][0]["params"]
+    assert params["password"] == cache_services_route.SECRET_PLACEHOLDER
+    assert params["username"] == (
+        "kv" if catalog_available else cache_services_route.SECRET_PLACEHOLDER
+    )
+    assert row.config.l2_storages[0].params["password"] == "hunter2"
+    assert set(history) == {"config", "internal_column", "excluded_column", "state"}
+    lookup.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_failed_cache_service_redaction_suppresses_update_and_keeps_removal(
+    monkeypatch,
+):
+    row = cache_services_route.CacheService.model_validate(
+        _secretful_service().model_dump()
+    )
+
+    async def subscribe(**kwargs):
+        for kind in (EventType.UPDATED, EventType.DELETED):
+            yield Event(
+                type=kind, data=row, changed_fields={"config": (None, row.config)}
+            )
+
+    monkeypatch.setattr(cache_services_route.CacheService, "subscribe", subscribe)
+    monkeypatch.setattr(cache_services_route, "async_session", MagicMock())
+    monkeypatch.setattr(
+        cache_services_route, "get_cache_provider", AsyncMock(side_effect=RuntimeError)
+    )
+    monkeypatch.setattr(
+        cache_services_route, "_redacted_blindly", MagicMock(side_effect=ValueError)
+    )
+    response = await cache_services_route.get_cache_services(
+        ctx=_user_ctx(), params=SimpleNamespace(watch=True, page=1, perPage=10)
+    )
+    (frame,) = [json.loads(frame) async for frame in response.body_iterator]
+    assert frame["type"] == EventType.DELETED.value
+    assert frame["data"] == {"id": row.id}
+    assert frame["changed_fields"] == {}
 
 
 @pytest.mark.asyncio
@@ -2097,7 +2375,7 @@ async def test_a_stream_masks_everything_when_the_catalog_cannot_be_read(
     await cache_services_route.get_cache_services(
         ctx=_user_ctx(), params=SimpleNamespace(watch=True, page=1, perPage=10)
     )
-    event = SimpleNamespace(data=_secretful_service())
+    event = Event(type=EventType.DELETED, data=_secretful_service())
 
     await captured["event_transform"](event)
 

@@ -26,12 +26,19 @@ from gpustack.schemas.runner_source import (
     RunnerOverrideEntryPublic,
     RunnerOverrideEntriesPublic,
 )
+from gpustack.schemas.router_source import (
+    RouterImageSource,
+    RouterOverrideEntry,
+)
 from gpustack.schemas.catalog_source import (  # noqa: F401  table registration
     CatalogSource,
     CatalogModelEntry,
 )
 from gpustack.schemas.inference_backend_source import (  # noqa: F401  table registration
     InferenceBackendSource,
+)
+from gpustack.schemas.custom_recipes import (  # noqa: F401  table registration
+    CustomRecipe,
 )
 from gpustack.schemas.cache_provider_source import (  # noqa: F401  table registration
     CacheProviderSource,
@@ -44,6 +51,8 @@ from gpustack.schemas.models import (
     ModelPublic,
     ModelsPublic,
     ModelRestartResult,
+    VolumeMount,
+    VolumeMountTypeEnum,
     ModelInstance,
     ModelInstanceCreate,
     ModelInstanceUpdate,
@@ -101,6 +110,12 @@ from gpustack.schemas.resource_events import (  # noqa: F401  table registration
     ResourceEventArchive,
 )
 from gpustack.schemas.common import PaginatedList
+from gpustack.schemas.benchmark_monitoring_payload import (  # noqa: F401 table registration
+    BenchmarkMonitoringPayload,
+)
+from gpustack.schemas.artifact_storage import (  # noqa: F401 table registration
+    ArtifactStorageCapacity,
+)
 from gpustack.schemas.benchmark import (
     ModelInstanceRuntimeInfo,
     ModelInstanceSnapshot,
@@ -171,6 +186,13 @@ from gpustack.schemas.organizations import (
     OrganizationPublic,
     OrganizationsPublic,
     OrganizationMembershipPublic,
+)
+from gpustack.schemas.request_priority_classes import (
+    RequestPriorityClass,
+    RequestPriorityClassListParams,
+    RequestPriorityClassPublic,
+    RequestPriorityClassUpdate,
+    RequestPriorityClassesPublic,
 )
 from gpustack.schemas.user_groups import (
     UserGroupCreate,
@@ -264,6 +286,8 @@ __all__ = [
     "ModelPublic",
     "ModelsPublic",
     "ModelRestartResult",
+    "VolumeMount",
+    "VolumeMountTypeEnum",
     "ModelInstance",
     "ModelInstanceCreate",
     "ModelInstanceUpdate",
@@ -324,8 +348,11 @@ __all__ = [
     "RunnerOverrideEntry",
     "RunnerOverrideEntryPublic",
     "RunnerOverrideEntriesPublic",
+    "RouterImageSource",
+    "RouterOverrideEntry",
     "CatalogSource",
     "CatalogModelEntry",
+    "CustomRecipe",
     "InferenceBackendSource",
     "Benchmark",
     "BenchmarkCreate",
@@ -387,6 +414,11 @@ __all__ = [
     "UserGroupPublic",
     "UserGroupsPublic",
     "UserGroupMembershipPublic",
+    "RequestPriorityClass",
+    "RequestPriorityClassListParams",
+    "RequestPriorityClassPublic",
+    "RequestPriorityClassUpdate",
+    "RequestPriorityClassesPublic",
     "ClusterAccess",
     "ClusterAccessPublic",
     "GPUInstancePersistentVolumeType",

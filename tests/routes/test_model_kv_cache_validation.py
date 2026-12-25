@@ -24,6 +24,9 @@ from gpustack.schemas.models import (
     ExtendedKVCacheConfig,
     KVCacheModeEnum,
     RoleSpec,
+    BackendEnum,
+    SourceEnum,
+    shared_cache_service_ids_by_role,
 )
 
 OWNER_PRINCIPAL = 42
@@ -43,6 +46,8 @@ def _fake_lookup(provider):
 
 def _model_in(ext, backend=None, distributed=False, backend_version=None, roles=None):
     return SimpleNamespace(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_filename=None,
         extended_kv_cache=ext,
         backend=backend,
         distributed_inference_across_workers=distributed,
@@ -110,6 +115,23 @@ async def test_disabled_config_passes():
         OWNER_PRINCIPAL,
         1,
     )
+
+
+@pytest.mark.asyncio
+async def test_kv_conductor_does_not_inherit_the_engine_cache(monkeypatch):
+    _patch_lookups(monkeypatch, _service())
+    model = _model_in(
+        _shared_ext(),
+        backend="vLLM",
+        roles=[
+            RoleSpec(name="prefill"),
+            RoleSpec(name="kv-conductor"),
+        ],
+    )
+
+    await models_route.validate_shared_kv_cache(MagicMock(), model, OWNER_PRINCIPAL, 1)
+
+    assert shared_cache_service_ids_by_role(model) == {"prefill": 9}
 
 
 @pytest.mark.asyncio
@@ -233,7 +255,10 @@ async def test_shared_allows_distributed_permission_flag(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_shared_rejects_cluster_without_supported_accelerator(monkeypatch):
+@pytest.mark.parametrize("backend", [BackendEnum.VLLM, "community-vllm"])
+async def test_shared_rejects_cluster_without_supported_accelerator(
+    monkeypatch, backend
+):
     """A cluster whose accelerators are all outside the provider's
     framework-scoped integrations would degrade on every instance —
     caught at creation instead."""
@@ -243,9 +268,11 @@ async def test_shared_rejects_cluster_without_supported_accelerator(monkeypatch)
         frameworks=["cuda"],
         workers=[_worker("cann"), _worker()],
     )
+    model = _model_in(_shared_ext(), backend=backend)
+    backend_families = {"community-vllm": BackendEnum.VLLM}
     with pytest.raises(BadRequestException) as exc_info:
         await models_route.validate_shared_kv_cache(
-            MagicMock(), _model_in(_shared_ext()), OWNER_PRINCIPAL, 1
+            MagicMock(), model, OWNER_PRINCIPAL, 1, backend_families=backend_families
         )
 
     assert "cann" in exc_info.value.message
@@ -994,3 +1021,150 @@ async def test_active_cache_references_are_protected_and_validated(
         )
     assert "Cache service not found" in error.value.message
     assert models_route.CacheService.one_by_id.await_args.args[1] == 9
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'backend,version,allowed',
+    [
+        ('SGLang', None, True),
+        ('community-sglang', '0.26.0', True),
+        ('community-sglang', '0.24.1', True),
+        ('community-sglang', 'nightly', True),
+        ('community-sglang', '0.23.0-custom', True),
+        (None, '0.26.0', True),
+        (None, None, False),
+        (None, '0.24.1', False),
+    ],
+)
+async def test_cache_version_checks_follow_role_backend_ownership(
+    monkeypatch, backend, version, allowed
+):
+    _patch_lookups(
+        monkeypatch,
+        _service(),
+        provider_backends=('vLLM', 'SGLang'),
+        versions='>=0.25.0',
+    )
+    model = _model_in(
+        _shared_ext(),
+        backend='vLLM',
+        backend_version='0.24.1',
+        roles=[_role('prefill', backend=backend, backend_version=version)],
+    )
+    backend_families = {'community-sglang': BackendEnum.SGLANG}
+    if allowed:
+        await models_route.validate_shared_kv_cache(
+            MagicMock(), model, OWNER_PRINCIPAL, 1, backend_families=backend_families
+        )
+    else:
+        with pytest.raises(BadRequestException) as exc:
+            await models_route.validate_shared_kv_cache(
+                MagicMock(),
+                model,
+                OWNER_PRINCIPAL,
+                1,
+                backend_families=backend_families,
+            )
+        assert '0.24.1' in exc.value.message
+
+
+@pytest.mark.asyncio
+async def test_stop_skips_cache_engine_version_only(monkeypatch):
+    from gpustack.schemas.models import ModelUpdate
+
+    stored = _stored_pd_model(ext=_shared_ext())
+    stored.roles = stored.disaggregation = None
+    stored.backend_version = "0.24.1"
+    stop = ModelUpdate(
+        name=stored.name,
+        source=stored.source,
+        huggingface_repo_id=stored.huggingface_repo_id,
+        replicas=0,
+    )
+    _patch_lookups(monkeypatch, _service(), versions=">=0.25.0")
+    await models_route.validate_shared_kv_cache(
+        MagicMock(), stop, OWNER_PRINCIPAL, 1, stored=stored
+    )
+    with pytest.raises(BadRequestException) as exc:
+        await models_route.validate_shared_kv_cache(
+            MagicMock(),
+            stop.model_copy(update={"backend_version": "0.24.0"}),
+            OWNER_PRINCIPAL,
+            1,
+            stored=stored,
+        )
+    assert "0.24.0" in exc.value.message
+    _patch_lookups(monkeypatch, _service(owner_principal_id=OWNER_PRINCIPAL + 1))
+    with pytest.raises(NotFoundException):
+        await models_route.validate_shared_kv_cache(
+            MagicMock(), stop, OWNER_PRINCIPAL, 1, stored=stored
+        )
+
+
+@pytest.mark.asyncio
+async def test_cache_floor_waiver_never_grants_access_to_a_foreign_service(monkeypatch):
+    from gpustack.api.exceptions import NotFoundException
+
+    model = _model_in(_shared_ext(), backend_version="0.24.1")
+    model.scheduler_validation = "warn"
+    _patch_lookups(monkeypatch, _service(), versions=">=0.25.0")
+    await models_route.validate_shared_kv_cache(MagicMock(), model, OWNER_PRINCIPAL, 1)
+    _patch_lookups(
+        monkeypatch,
+        _service(owner_principal_id=OWNER_PRINCIPAL + 1),
+        versions=">=0.25.0",
+    )
+    with pytest.raises(NotFoundException):
+        await models_route.validate_shared_kv_cache(
+            MagicMock(), model, OWNER_PRINCIPAL, 1
+        )
+
+
+@pytest.mark.asyncio
+async def test_builtin_lmcache_allows_cann_vllm_0_34_and_rejects_older_or_sglang(
+    monkeypatch,
+):
+    from gpustack.server.cache_provider_catalog import asset_providers
+
+    lmcache = next(p for p in asset_providers() if p.name == "LMCache")
+    monkeypatch.setattr(
+        models_route.CacheService, "one_by_id", AsyncMock(return_value=_service())
+    )
+    monkeypatch.setattr(models_route, "get_cache_provider", _fake_lookup(lmcache))
+    monkeypatch.setattr(
+        models_route.Worker,
+        "all_by_fields",
+        AsyncMock(return_value=[_worker("cann")]),
+    )
+
+    await models_route.validate_shared_kv_cache(
+        MagicMock(),
+        _model_in(_shared_ext(), backend="vLLM", backend_version="0.34.0"),
+        OWNER_PRINCIPAL,
+        1,
+    )
+    await models_route.validate_shared_kv_cache(
+        MagicMock(),
+        _model_in(_shared_ext(), backend="vLLM", backend_version=None),
+        OWNER_PRINCIPAL,
+        1,
+    )
+
+    with pytest.raises(BadRequestException) as older_exc:
+        await models_route.validate_shared_kv_cache(
+            MagicMock(),
+            _model_in(_shared_ext(), backend="vLLM", backend_version="0.32.0"),
+            OWNER_PRINCIPAL,
+            1,
+        )
+    assert ">=0.34.0" in older_exc.value.message
+
+    with pytest.raises(BadRequestException) as sglang_exc:
+        await models_route.validate_shared_kv_cache(
+            MagicMock(),
+            _model_in(_shared_ext(), backend="SGLang", backend_version="1.0.0"),
+            OWNER_PRINCIPAL,
+            1,
+        )
+    assert "cann" in sglang_exc.value.message

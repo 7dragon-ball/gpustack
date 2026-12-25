@@ -69,11 +69,25 @@ class ClientConnectionManager(UpstreamClientConnectionManager):
         super().__init__(websocket)
         self._instance_tasks: set[asyncio.Task] = set()
 
-    async def handle_client_connect_request(self, msg: ConnectRequestMessage) -> None:
-        if msg.target_url == INSTANCE_CHANNEL:
+    async def dispatch(self, msg: SessionBaseMessage) -> None:
+        # Reserve this channel synchronously, outside the ordinary TCP dial
+        # queue. A DISCONNECT may be the very next frame on this socket.
+        if (
+            isinstance(msg, ConnectRequestMessage)
+            and msg.target_url == INSTANCE_CHANNEL
+        ):
             await self._start_instance(msg)
             return
-        await super().handle_client_connect_request(msg)
+        await super().dispatch(msg)
+
+    async def close_all(self) -> None:
+        """Cancel Pod lookups while the Worker tears down its ordinary sessions."""
+        # Cancel before yielding so a queued task cannot start on a dead link.
+        tasks = self._cancel_instance_tasks()
+        try:
+            await super().close_all()
+        finally:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _start_instance(self, msg: ConnectRequestMessage) -> None:
         # Reserve the session before acknowledging it. Slow Kubernetes reads
@@ -117,9 +131,12 @@ class ClientConnectionManager(UpstreamClientConnectionManager):
         self._instance_tasks.add(task)
         task.add_done_callback(finished)
 
-    async def close_instance_sessions(self) -> None:
-        """Release Pod connections belonging to this Worker WebSocket."""
+    def _cancel_instance_tasks(self):
         tasks = list(self._instance_tasks)
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        return tasks
+
+    async def close_instance_sessions(self) -> None:
+        """Release Pod connections on v2.3.1, which has no close_all hook."""
+        await asyncio.gather(*self._cancel_instance_tasks(), return_exceptions=True)

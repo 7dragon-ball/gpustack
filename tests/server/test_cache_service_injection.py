@@ -20,7 +20,14 @@ from gpustack.schemas.cache_services import (
     CacheServiceInstance,
     CacheServiceStateEnum,
 )
-from gpustack.schemas.models import ExtendedKVCacheConfig, KVCacheModeEnum
+from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+from gpustack.schemas.models import (
+    BackendEnum,
+    ExtendedKVCacheConfig,
+    KVCacheModeEnum,
+    RoleSpec,
+    role_effective_model,
+)
 from gpustack.server.cache_services import (
     resolve_instance_cache_config,
     resolve_instance_cache_config_safe,
@@ -169,6 +176,150 @@ async def test_resolve_injects_for_running_managed_instance():
     assert snapshot.args[0] == "--kv-transfer-config"
     assert '"lmcache.mp.host":"tcp://10.0.0.5"' in snapshot.args[1]
     assert '"lmcache.mp.port":9000' in snapshot.args[1]
+
+
+@pytest.mark.asyncio
+async def test_resolve_injects_cann_vllm_with_grpc_and_legacy_ipc():
+    """CANN vLLM workers >= 0.34.0 receive gRPC transport and
+    lmcache.mp.use_vmm_api=false; older versions degrade cleanly."""
+    cann_worker = SimpleNamespace(
+        id=2,
+        ip="10.0.0.5",
+        deleted_at=None,
+        status=SimpleNamespace(gpu_devices=[SimpleNamespace(type="cann")]),
+    )
+    model = shared_cache_model()
+    model.backend_version = "0.34.0"
+    with patch_lookups(managed_cache_service(provider_version="0.5.9")):
+        snapshot = await resolve_instance_cache_config(
+            MagicMock(), model, worker=cann_worker
+        )
+
+    assert snapshot is not None
+    assert snapshot.injected is True
+    assert snapshot.env == {"PYTHONHASHSEED": "0"}
+    assert snapshot.args[0] == "--kv-transfer-config"
+    assert json.loads(snapshot.args[1]) == {
+        "kv_connector": "LMCacheMPConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "lmcache.mp.host": "grpc://10.0.0.5",
+            "lmcache.mp.port": 9000,
+            "lmcache.mp.mp_transfer_mode": "auto",
+            "lmcache.mp.use_vmm_api": False,
+        },
+    }
+    assert snapshot.args[2:] == ["--shutdown-timeout", "20"]
+
+    older = shared_cache_model()
+    older.backend_version = "0.32.0"
+    with patch_lookups(managed_cache_service(provider_version="0.5.9")):
+        degraded = await resolve_instance_cache_config(
+            MagicMock(), older, worker=cann_worker
+        )
+    assert degraded is not None
+    assert degraded.injected is False
+    assert ">=0.34.0" in degraded.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "family,version,shared_argument",
+    [
+        (BackendEnum.VLLM, "0.26.0", "--kv-transfer-config"),
+        (BackendEnum.VLLM, None, "--kv-transfer-config"),
+        (BackendEnum.SGLANG, "0.5.13", "--enable-lmcache"),
+        (BackendEnum.VLLM, "nightly", "--kv-transfer-config"),
+        (BackendEnum.VLLM, "0.20.0", "--kv-transfer-config"),
+        (BackendEnum.VLLM, "0.23.0-custom", "--kv-transfer-config"),
+        (BackendEnum.SGLANG, "26.0.0", "--enable-lmcache"),
+    ],
+)
+async def test_scoped_role_family_resolves_and_supplies_worker_cache_arguments(
+    monkeypatch, family, version, shared_argument
+):
+    from gpustack.worker.backends.sglang import SGLangServer
+    from gpustack.worker.backends.vllm import VLLMServer
+
+    model = shared_cache_model()
+    model.backend = BackendEnum.VLLM
+    model.owner_principal_id = 42
+    model.roles = [
+        RoleSpec(
+            name="prefill",
+            backend="community-engine",
+            backend_version=version,
+            image_name="community/engine:custom" if version else None,
+        ),
+        RoleSpec(name="decode", extended_kv_cache=ExtendedKVCacheConfig(enabled=False)),
+    ]
+    definitions = AsyncMock(
+        return_value=[
+            InferenceBackend(
+                backend_name="community-engine",
+                backend_family=family,
+                owner_principal_id=42,
+                default_version="0.26.0",
+                version_configs=VersionConfigDict.model_validate(
+                    {"0.26.0": {"image_name": "community/engine:custom"}}
+                ),
+            ),
+            InferenceBackend(
+                backend_name="community-engine",
+                backend_family=(
+                    BackendEnum.VLLM
+                    if family == BackendEnum.SGLANG
+                    else BackendEnum.SGLANG
+                ),
+                owner_principal_id=99,
+            ),
+        ]
+    )
+    monkeypatch.setattr(InferenceBackend, "cached_all", definitions)
+    worker = SimpleNamespace(
+        id=2,
+        ip="10.0.0.5",
+        deleted_at=None,
+        status=SimpleNamespace(gpu_devices=[SimpleNamespace(type="cuda")]),
+    )
+    with patch_lookups(managed_cache_service()):
+        snapshot = await resolve_instance_cache_config(
+            MagicMock(), model, worker=worker, role="prefill"
+        )
+        assert (
+            await resolve_instance_cache_config(
+                MagicMock(), model, worker=worker, role="decode"
+            )
+            is None
+        )
+
+    assert model.backend == BackendEnum.VLLM
+    assert model.roles[0].backend == "community-engine"
+    assert model.roles[0].backend_version == version
+    assert definitions.await_count == 1
+    server_class = VLLMServer if family == BackendEnum.VLLM else SGLangServer
+    server = server_class.__new__(server_class)
+    server._model = role_effective_model(model, "prefill")
+    server._model_instance = SimpleNamespace(cache_config=snapshot)
+    server.inference_backend = definitions.return_value[0]
+    image, selected_version = server._resolve_image()
+    assert image == "community/engine:custom"
+    assert selected_version == ("0.26.0" if version is None else None)
+    assert server._resolved_image_dependencies is None
+    args = (
+        server._build_extended_kv_cache_arguments(None)
+        if family == BackendEnum.VLLM
+        else server._get_hicache_arguments()
+    )
+    if shared_argument:
+        assert snapshot.injected
+        assert snapshot.env == {"PYTHONHASHSEED": "0"}
+        assert shared_argument in args
+        assert args == snapshot.args
+    else:
+        assert not snapshot.injected
+        assert "cannot verify" in snapshot.reason.lower()
+        assert not args
 
 
 @pytest.mark.asyncio
@@ -551,10 +702,33 @@ def disaggregated_shared_cache_model(backend_version):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "version", ["0.24.1", "0.25.3", "0.26.0", "0.25.3-custom", None]
+    "backend,version",
+    [
+        (BackendEnum.VLLM, "0.24.1"),
+        (BackendEnum.VLLM, "0.25.3"),
+        (BackendEnum.VLLM, "0.26.0"),
+        (BackendEnum.VLLM, "0.25.3-custom"),
+        (BackendEnum.VLLM, None),
+        ("community-vllm", "nightly"),
+    ],
 )
-async def test_pd_explicit_engine_ranges_do_not_drop_requested_cache(version):
+async def test_pd_explicit_engine_ranges_do_not_drop_requested_cache(
+    monkeypatch, backend, version
+):
     model = disaggregated_shared_cache_model(version)
+    model.backend = backend
+    if backend != BackendEnum.VLLM:
+        monkeypatch.setattr(
+            InferenceBackend,
+            "cached_all",
+            AsyncMock(
+                return_value=[
+                    InferenceBackend(
+                        backend_name=backend, backend_family=BackendEnum.VLLM
+                    )
+                ]
+            ),
+        )
     with patch_lookups(managed_cache_service()):
         snapshot = await resolve_instance_cache_config(
             MagicMock(),
@@ -921,3 +1095,161 @@ async def test_router_never_attaches_the_models_shared_cache(backend, mode):
             await resolve_instance_cache_config(MagicMock(), model, role="router")
             is None
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "saved,mandate,injected",
+    [
+        ("warn", "strict", True),
+        ("strict", "warn", False),
+        (None, "warn", True),
+        (None, "strict", False),
+    ],
+)
+async def test_cache_refresh_follows_placement(
+    config, monkeypatch, caplog, saved, mandate, injected
+):
+    from gpustack.schemas.models import ModelInstanceStateEnum
+    from gpustack.server import controllers
+    from gpustack.server.services import ModelInstanceService
+    from gpustack.validation.scheduler import EngineValidation
+    from tests.utils.model import new_model_instance
+
+    monkeypatch.setattr(config, "scheduler_validation", mandate)
+    model = shared_cache_model()
+    model.backend_version = "0.24.1"
+    model.env = {"API_KEY": model.backend_version}
+    issue = "outside the cache provider's supported"
+    service = managed_cache_service()
+    worker = SimpleNamespace(id=2, ip="10.0.0.5", deleted_at=None)
+    instance = new_model_instance(31, "test", model.id, worker_id=worker.id)
+    if saved:
+        instance.scheduler_validation_result = EngineValidation(
+            mode=saved, warnings=["placement rule"] if saved == "warn" else []
+        )
+    monkeypatch.setattr(
+        controllers.Model, "all_by_fields", AsyncMock(return_value=[model])
+    )
+    monkeypatch.setattr(
+        controllers.Worker, "all_by_fields", AsyncMock(return_value=[worker])
+    )
+    monkeypatch.setattr(
+        controllers.ModelInstance, "all_by_fields", AsyncMock(return_value=[instance])
+    )
+    update = AsyncMock()
+    monkeypatch.setattr(ModelInstanceService, "update", update)
+    controller = controllers.CacheServiceController(MagicMock())
+    session = AsyncMock()
+    instance.state = ModelInstanceStateEnum.DOWNLOADING
+    with patch_lookups(service, worker=worker, instances=[]):
+        await controller._refresh_attached_snapshots(session, service)
+        assert not instance.cache_config.injected
+        assert issue not in caplog.text
+    update.reset_mock()
+    with patch_lookups(service, worker=worker):
+        await controller._refresh_attached_snapshots(session, service)
+        assert instance.cache_config.injected is injected
+        assert caplog.text.count(issue) == int(injected)
+        assert model.backend_version not in caplog.text
+        if saved == "warn":
+            warnings = instance.scheduler_validation_result.warnings
+            assert len(warnings) == 2 and warnings[0] == "placement rule"
+            assert issue in warnings[1] and model.backend_version not in warnings[1]
+        caplog.clear()
+        await controller._refresh_attached_snapshots(session, service)
+        update.assert_awaited_once()
+        assert issue not in caplog.text
+
+        instance.state = ModelInstanceStateEnum.RUNNING
+        # The running engine's original decision is immutable even when a
+        # newly resolved version would add another warning.
+        model.backend_version = "0.23.0"
+        decision = instance.scheduler_validation_result
+        if decision:
+            decision = decision.model_copy(deep=True)
+        await controller._refresh_attached_snapshots(session, service)
+        assert instance.cache_config.endpoint_live is not False
+        assert controller._CACHE_READY_HINT not in (instance.cache_config.reason or "")
+        assert issue not in caplog.text
+        update.assert_awaited_once()
+
+    assert instance.scheduler_validation_result == decision
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "saved,preference,mandate,expected",
+    [
+        ("warn", "warn", "strict", "strict"),
+        ("strict", "strict", "warn", "warn"),
+        ("warn", None, None, "strict"),
+        ("strict", "warn", None, "warn"),
+    ],
+)
+async def test_managed_rebind_uses_new_cache_policy(
+    config, monkeypatch, caplog, saved, preference, mandate, expected
+):
+    from gpustack.server.services import ModelInstanceService
+    from gpustack.validation.scheduler import EngineValidation
+    from tests.utils.model import new_model_instance
+
+    monkeypatch.setattr(config, "scheduler_validation", mandate)
+    monkeypatch.setattr(
+        "gpustack.utils.model_source.get_draft_model_source",
+        AsyncMock(return_value=None),
+    )
+    model = shared_cache_model()
+    model.backend_version = "0.24.1"
+    model.scheduler_validation = preference
+    model.env = {"API_KEY": model.backend_version}
+    instance = new_model_instance(31, "test", model.id, worker_id=2)
+    instance.scheduler_validation_result = EngineValidation(
+        mode=saved, warnings=["old configuration"] if saved == "warn" else []
+    )
+    service = ModelInstanceService(AsyncMock())
+    with patch_lookups(managed_cache_service()):
+        rebound = await service._managed_restart_configuration(
+            instance, model, backend_family=BackendEnum.VLLM
+        )
+
+    assert rebound["cache_config"].injected is (expected == "warn")
+    decision = rebound["scheduler_validation_result"]
+    assert decision.mode == expected
+    issue = "outside the cache provider's supported"
+    if expected == "warn":
+        assert len(decision.warnings) == 1 and issue in decision.warnings[0]
+        assert caplog.text.count(issue) == 1
+        assert model.backend_version not in decision.warnings[0]
+        assert model.backend_version not in caplog.text
+    else:
+        assert not decision.warnings
+        assert issue not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("placement", [False, True])
+async def test_warn_keeps_requested_cache_injection_below_engine_floor(
+    placement, caplog
+):
+    from gpustack.validation.scheduler import EngineValidation
+
+    model = shared_cache_model()
+    model.backend_version = "0.24.1"
+    model.scheduler_validation = "warn"
+    validation = EngineValidation.for_model(model) if placement else None
+    with patch_lookups(managed_cache_service()):
+        snapshot = await resolve_instance_cache_config(
+            MagicMock(),
+            model,
+            worker=SimpleNamespace(id=2, ip="10.0.0.5", deleted_at=None),
+            validation=validation,
+        )
+    assert snapshot.injected and snapshot.args
+    issue = "outside the cache provider's supported"
+    if placement:
+        assert len(validation.warnings) == 1 and issue in validation.warnings[0]
+        assert issue not in caplog.text
+    else:
+        assert caplog.text.count(issue) == 1
+        assert "10.0.0.5" not in caplog.text

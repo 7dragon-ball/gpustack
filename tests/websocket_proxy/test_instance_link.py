@@ -178,7 +178,8 @@ async def test_deleting_idle_worker_frees_legacy_route(release, monkeypatch):
                 await task
             await asyncio.gather(*release.tasks)
             assert not release.state.links
-            assert not release.server._foreign_cidr_claims(uuid4(), [IP + "/32"])
+            assert release.server.get_connection_manager(IP) is None
+            assert release.server._cidr_registry.find_exact(IP + "/32") is None
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)

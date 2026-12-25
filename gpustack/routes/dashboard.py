@@ -4,7 +4,7 @@ from fastapi import APIRouter, Query
 from sqlmodel import desc, distinct, select, func, col, and_, or_
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.schemas.common import ItemList
+from gpustack.schemas.common import DatabaseId, ItemList
 from gpustack.schemas.dashboard import (
     CurrentSystemLoad,
     HistorySystemLoad,
@@ -60,7 +60,7 @@ def _resolve_dashboard_scope(ctx: TenantContext) -> Optional[int]:
 async def dashboard(
     session: SessionDep,
     ctx: TenantContextDep,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
 ):
     # Cluster visibility grants infrastructure statistics. Model activity
     # requires dashboard permissions and is scoped to the caller's tenant.
@@ -447,10 +447,27 @@ async def _get_maas_active_models(
         return []
 
     provider_ids = [p.id for p in all_providers]
+    models_by_provider_and_name = {
+        (p.id, m.name): m for p in all_providers for m in (p.models or [])
+    }
+    if not models_by_provider_and_name:
+        return []
+
     total_tokens = func.sum(
         ModelUsage.prompt_token_count + ModelUsage.completion_token_count
     )
-    # Aggregate model usage in the database for efficiency
+    # Aggregate model usage in the database for efficiency. Only models still
+    # present on their provider are eligible, so a model removed from the
+    # provider's list does not show up on the dashboard even though its
+    # historical usage rows remain. Filtering in SQL keeps the result bounded
+    # by the limit instead of materializing every historical model name.
+    current_model_conditions = [
+        and_(
+            col(ModelUsage.provider_id) == provider_id,
+            col(ModelUsage.model_name) == model_name,
+        )
+        for provider_id, model_name in models_by_provider_and_name
+    ]
     statement = (
         select(
             ModelUsage.provider_id,
@@ -458,15 +475,12 @@ async def _get_maas_active_models(
             total_tokens.label("total_token_count"),
         )
         .where(col(ModelUsage.provider_id).in_(provider_ids))
+        .where(or_(*current_model_conditions))
         .group_by(ModelUsage.provider_id, ModelUsage.model_name)
         .order_by(func.coalesce(total_tokens, 0).desc())
         .limit(10)
     )
     top_model_usages = (await session.exec(statement)).all()
-
-    models_by_provider_and_name = {
-        (p.id, m.name): m for p in all_providers for m in (p.models or [])
-    }
 
     provider_id_to_name = {p.id: p.name for p in all_providers}
 
@@ -696,11 +710,11 @@ async def usage(
     end_date: Optional[date] = Query(
         None, description="End date for the usage data (YYYY-MM-DD). Defaults to today."
     ),
-    model_ids: Optional[List[int]] = Query(
+    model_ids: Optional[List[DatabaseId]] = Query(
         None,
         description="Filter by model IDs. Defaults to all models.",
     ),
-    user_ids: Optional[List[int]] = Query(
+    user_ids: Optional[List[DatabaseId]] = Query(
         None, description="Filter by user IDs. Defaults to all users."
     ),
     provider_model_names: Optional[List[str]] = Query(
@@ -722,7 +736,11 @@ async def usage(
         provider_model_names=get_models_by_provider_id(provider_model_names or []),
         owner_principal_id=owner_principal_id,
     )
-    return ItemList[ModelUsage](items=items)
+    # Cluster attribution belongs to the overview contract; keep the legacy
+    # raw-usage payload independent of this storage-only dimension.
+    return ItemList[ModelUsage](items=items).model_dump(
+        mode='json', exclude={'items': {'__all__': {'cluster_id'}}}
+    )
 
 
 @router.get("/usage/stats")
@@ -736,11 +754,11 @@ async def usage_stats(
     end_date: Optional[date] = Query(
         None, description="End date for the usage data (YYYY-MM-DD). Defaults to today."
     ),
-    model_ids: Optional[List[int]] = Query(
+    model_ids: Optional[List[DatabaseId]] = Query(
         None,
         description="Filter by model IDs. Defaults to all models.",
     ),
-    user_ids: Optional[List[int]] = Query(
+    user_ids: Optional[List[DatabaseId]] = Query(
         None, description="Filter by user IDs. Defaults to all users."
     ),
     provider_model_names: Optional[List[str]] = Query(

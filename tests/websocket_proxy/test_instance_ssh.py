@@ -36,7 +36,7 @@ from gpustack.websocket_proxy.message import (
     pack_message,
     parse_message,
 )
-from gpustack.fork.message_server import MessageServerHandler
+from gpustack.websocket_proxy.message_server import MessageServerHandler
 from gpustack.worker import instance_ssh as worker
 
 TARGET = dict(
@@ -393,8 +393,14 @@ async def test_cancel_before_worker_task_starts(endpoint):
     await client.dispatch(
         ConnectRequestMessage(session_id=uuid4(), target_url=INSTANCE_CHANNEL)
     )
-    await client.close_instance_sessions()
+    ordinary = NS(close=AsyncMock())
+    client.connections()[uuid4()] = ordinary
+    assert not client._connecting
+    await client.close_all()
     assert not client.connections()
+    assert not client._instance_tasks
+    ordinary.close.assert_awaited_once()
+    endpoint.dial.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -456,7 +462,12 @@ async def test_replaced_worker_cannot_route_frames_or_unregister_new_link():
     )
     uid = uuid4()
     old_queue, current_queue = asyncio.Queue(), asyncio.Queue()
-    old = NS(accept=AsyncMock(), receive=old_queue.get, send_bytes=AsyncMock())
+    old = NS(
+        accept=AsyncMock(),
+        receive=old_queue.get,
+        send_bytes=AsyncMock(),
+        close=AsyncMock(),
+    )
     current = NS(accept=AsyncMock(), receive=current_queue.get, send_bytes=AsyncMock())
 
     async def register(ws, cidr):

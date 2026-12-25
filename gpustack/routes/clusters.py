@@ -43,6 +43,10 @@ from gpustack.api.tenant import (
 )
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.server.bus import Event, event_field
+from gpustack.server.cluster_load import (
+    populate_cluster_summary_counts,
+    populate_clusters_load,
+)
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.server.worker_request import stream_to_worker
@@ -98,8 +102,10 @@ from gpustack.k8s.bootstrap import render_bootstrap
 from gpustack.k8s.chart import chart_available
 from gpustack.k8s.manifest_template import TemplateConfig
 from gpustack.config.config import (
+    worker_trace_endpoint,
     get_global_config,
     get_cluster_image_name,
+    has_custom_container_namespace,
 )
 from gpustack.utils.certificates import read_server_ca_bundle, server_ca_checksum
 from gpustack.utils.grafana import resolve_grafana_base_url
@@ -308,6 +314,7 @@ async def get_clusters(
             )
 
         if params.page < 1 or params.perPage < 1:
+            await populate_clusters_load(session, items)
             # Return all items.
             pagination = Pagination(
                 page=1,
@@ -319,17 +326,22 @@ async def get_clusters(
 
         # sort in memory
         order_by = params.order_by
+        needs_load_for_sort = any(
+            field.startswith("load.") for field, _ in (order_by or [])
+        )
+        if needs_load_for_sort:
+            await populate_clusters_load(session, items)
+
         if order_by:
-            for field, direction in reversed(order_by):
-                items.sort(
-                    key=_make_sort_key(field),
-                    reverse=direction == "desc",
-                )
+            items = _sort_clusters(items, order_by)
 
         # Paginate results.
         start = (params.page - 1) * params.perPage
         end = start + params.perPage
         paginated_items = items[start:end]
+
+        if not needs_load_for_sort:
+            await populate_clusters_load(session, paginated_items)
 
         count = len(items)
         total_page = math.ceil(count / params.perPage)
@@ -345,17 +357,46 @@ async def get_clusters(
         )
 
 
+def _sort_clusters(items: list, order_by: list) -> list:
+    sorted_items = list(items)
+    for field, direction in reversed(order_by):
+        reverse = direction == "desc"
+        non_null = []
+        nulls = []
+        for item in sorted_items:
+            if _resolve_sort_value(item, field) is not None:
+                non_null.append(item)
+            else:
+                nulls.append(item)
+        non_null.sort(
+            key=_make_sort_key(field),
+            reverse=reverse,
+        )
+        sorted_items = non_null + nulls
+    return sorted_items
+
+
+def _resolve_sort_value(obj: Any, field: str) -> Any:
+    current = obj
+    for part in field.split("."):
+        if current is None:
+            return None
+        current = getattr(current, part, None)
+    return current
+
+
 def _make_sort_key(field: str) -> Callable[[Any], tuple]:
     """
     Returns a key function for sorting objects by a given field.
     Handles:
       - None values (placed at the end regardless of sort direction),
       - Enum instances (uses .value for comparison),
+      - Dotted nested paths (e.g. ``load.gpu_utilization``),
       - Other types (str, int, float, datetime, etc.) as long as they are comparable.
     """
 
     def key_func(obj: Any) -> tuple:
-        val = getattr(obj, field, None)
+        val = _resolve_sort_value(obj, field)
         if val is None:
             # (1, None) ensures None is sorted after non-None values
             return (1, None)
@@ -378,6 +419,7 @@ async def get_cluster(session: SessionDep, ctx: TenantContextDep, id: int):
         options=CLUSTER_LOAD_OPTIONS,
     )
     assert_cluster_visible(ctx, cluster, not_found_message=f"cluster {id} not found")
+    await populate_clusters_load(session, [cluster])
     return cluster
 
 
@@ -497,18 +539,23 @@ def _shuihua_pull_decision(
     validates, mirroring get_cluster_image_name.
 
     A full image override decides the image outright — the cluster's own, or
-    the server-level one for a cluster pinning neither a registry nor a
-    repository, which a Helm install always sets. Otherwise the resolved
-    registry does, so that is what gets validated instead.
+    the server-level one for a cluster pinning neither a registry, repository
+    nor custom namespace, which a Helm install always sets. Otherwise the
+    resolved registry does, so that is what gets validated instead.
     """
     cfg = get_global_config()
     effective_config = _post_update_worker_config(input, existing)
     override = effective_config.image_name_override if effective_config else None
     cluster_repo = effective_config.image_repo if effective_config else None
+    cluster_namespace = (
+        effective_config.container_namespace if effective_config else None
+    )
     cluster_registry = _post_update_cluster_registry(input, existing)
     server_override = (
         cfg.image_name_override
-        if cluster_registry is None and cluster_repo is None
+        if cluster_registry is None
+        and cluster_repo is None
+        and not has_custom_container_namespace(cluster_namespace)
         else None
     )
 
@@ -1005,15 +1052,12 @@ async def update_cluster(
     await check_topology_layers_not_stranded(session, cluster, input)
 
     try:
+        await populate_cluster_summary_counts(session, cluster)
         await cluster.update(session=session, source=input)
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to update cluster: {e}")
 
-    return await Cluster.one_by_id(
-        session,
-        id,
-        options=CLUSTER_LOAD_OPTIONS,
-    )
+    return cluster
 
 
 async def check_topology_layers_not_stranded(
@@ -1146,12 +1190,14 @@ async def set_default_cluster(session: SessionDep, ctx: TenantContextDep, id: in
         )
         for dc in existing_defaults:
             if dc.id != cluster.id:
+                await populate_cluster_summary_counts(session, dc)
                 await dc.update(
                     session=session,
                     source={"is_default": False},
                     auto_commit=False,
                 )
         # Set this cluster as the Org's default.
+        await populate_cluster_summary_counts(session, cluster)
         await cluster.update(
             session=session,
             source={"is_default": True},
@@ -1202,6 +1248,9 @@ def get_registration_from_cluster(
     server_url = get_server_url(request, cluster.server_url)
     env = parse_base_model_to_env_vars(sensitive_registration)
     global_config = get_global_config()
+    trace_endpoint = worker_trace_endpoint(global_config)
+    if trace_endpoint:
+        env["GPUSTACK_TRACE_OTLP_ENDPOINT"] = trace_endpoint
     is_server_configured_endpoint = cluster.server_url is None or bool(
         global_config
         and global_config.server_external_url
@@ -1406,6 +1455,7 @@ _CLUSTER_PROXY_REQUEST_HEADER_SKIP = {
     "x-forwarded-host",
     "x-forwarded-port",
     "x-forwarded-proto",
+    "x-gpustack-gateway-hop",
 }
 
 

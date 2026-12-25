@@ -4,9 +4,11 @@ import sys
 import threading
 from typing import List, Union
 from unittest.mock import patch
+import aiofiles
 import pytest
 
 from gpustack.worker import logs as worker_logs
+from gpustack.worker.log_export import EngineLogExport
 from gpustack.worker.logs import (
     LineWindow,
     LogOptions,
@@ -17,6 +19,110 @@ from gpustack.worker.logs import (
     plan_line_window,
     read_line_slice,
 )
+
+
+def _export_source(tmp_path, export, instance_name, role=None):
+    from types import SimpleNamespace
+
+    source = tmp_path / "serve" / f"{instance_name}.12" / "0"
+    source.mkdir(parents=True)
+    (source / "container.log").write_text(f"{instance_name}\n")
+    instance = SimpleNamespace(
+        id=12, model_id=7, cluster_id=2, restart_count=0, role=role
+    )
+    export.register(source, instance, worker_id=6)
+    return source
+
+
+def test_log_export_retains_registered_generation_across_same_name_recreation(
+    tmp_path, monkeypatch
+):
+    from gpustack.worker import log_export
+
+    monkeypatch.setattr(log_export, "time_ns", lambda: 1_000_000_000)
+    export = EngineLogExport(tmp_path)
+    source = _export_source(tmp_path, export, "same", "prefill")
+    alias = next((tmp_path / "engine-export" / "archives").iterdir())
+    assert alias.name.startswith("2.6.7.12.0.prefill.")
+    assert (alias / "container.log").read_text() == "same\n"
+    (source / "container.log.1").write_text("rotated\n")
+    assert (alias / "container.log.1").read_text() == "rotated\n"
+
+    export.retain(source.parent)
+    assert not source.exists()
+    assert (alias / "container.log.1").read_text() == "rotated\n"
+    replacement = _export_source(tmp_path, export, "same", "prefill")
+    (replacement / "container.log").write_text("replacement\n")
+    assert (alias / "container.log").read_text() == "same\n"
+
+    monkeypatch.setattr(log_export, "time_ns", lambda: 6_000_000_000)
+    EngineLogExport(tmp_path).prune()
+    assert not alias.is_symlink()
+    assert (replacement / "container.log").read_text() == "replacement\n"
+
+
+def test_log_export_publishes_only_the_final_alias(tmp_path, monkeypatch):
+    archives = tmp_path / "engine-export/archives"
+    replace = Path.replace
+
+    def check_publish(source, target):
+        if target.parent == archives:
+            assert not list(archives.iterdir())
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", check_publish)
+    _export_source(tmp_path, EngineLogExport(tmp_path), "registered")
+    assert len(list(archives.iterdir())) == 1
+
+
+@pytest.mark.parametrize("limit", ["_MAX_RETAINED_BYTES", "_MAX_RETAINED_ARCHIVES"])
+def test_log_export_skips_archives_when_retention_budget_is_full(
+    tmp_path, monkeypatch, limit
+):
+    from gpustack.worker import log_export
+
+    monkeypatch.setattr(log_export, limit, 0)
+    export = EngineLogExport(tmp_path)
+    source = _export_source(tmp_path, export, "registered")
+    export.retain(source)
+    assert source.exists()
+    assert not list((tmp_path / "engine-export" / "archives").iterdir())
+
+
+def test_log_export_prunes_dangling_aliases_without_retired_directories(tmp_path):
+    export = EngineLogExport(tmp_path)
+    stale = _export_source(tmp_path, export, "stale")
+    live = _export_source(tmp_path, export, "live", "prefill")
+    (stale / "container.log").unlink()
+    stale.rmdir()
+
+    export.prune()
+
+    archives = tmp_path / "engine-export/archives"
+    assert [alias.resolve() for alias in archives.iterdir()] == [live]
+    assert not (tmp_path / "engine-export/retired").exists()
+
+
+def test_log_export_retains_archive_after_a_rotation_file_disappears(
+    tmp_path, monkeypatch
+):
+    export = EngineLogExport(tmp_path)
+    source = _export_source(tmp_path, export, "active")
+    rotated = source / "container.log.1"
+    rotated.write_text("rotated")
+    lstat = Path.lstat
+
+    def remove_during_stat(path):
+        if path == rotated:
+            path.unlink(missing_ok=True)
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", remove_during_stat)
+    export.retain(source)
+
+    assert not source.exists()
+    (alias,) = (tmp_path / "engine-export/archives").iterdir()
+    assert (alias / "container.log").read_text() == "active\n"
 
 
 @pytest.fixture
@@ -98,6 +204,44 @@ async def test_log_generator_follow(sample_log_file):
         assert normalize_newlines(line6) == "line6\n"
     except StopAsyncIteration:
         pytest.fail("Expected a new line in the log file")
+
+
+@pytest.mark.asyncio
+async def test_preparation_handoff_bounds_unread_bytes_while_writer_continues(tmp_path):
+    path = tmp_path / "main.log"
+    path.write_text("已发送\n待发送\n")
+    stop = asyncio.Event()
+    stream = log_generator(
+        str(path), LogOptions(follow=True, stop_event=stop, drain_on_stop=True)
+    )
+    try:
+        assert await anext(stream) == "已发送\n"
+        with path.open("ab") as output:
+            output.write(b"\x1b[2K100%\r")
+        stop.set()
+        assert await anext(stream) == "待发送\n"
+        with path.open("ab") as output:
+            output.write(b"after handoff\n")
+        assert await anext(stream) == "\x1b[2K100%\r"
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(anext(stream), 1)
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_normal_follow_stop_keeps_immediate_eof(tmp_path):
+    path = tmp_path / "main.log"
+    path.write_text("sent\n")
+    stop = asyncio.Event()
+    async with aiofiles.open(path, "r") as file:
+        stream = worker_logs.follow_file(file, stop)
+        assert await anext(stream) == "sent\n"
+        with path.open("a") as output:
+            output.write("unread\n")
+        stop.set()
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(anext(stream), 1)
 
 
 @pytest.mark.asyncio

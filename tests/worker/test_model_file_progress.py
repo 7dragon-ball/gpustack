@@ -735,6 +735,7 @@ async def test_deleting_stalled_huggingface_download_aborts_before_cleanup(
     task_factory, monkeypatch, caplog, tmp_path, blocked_at
 ):
     task = task_factory()
+    task._config = task._config.model_copy(update={'cache_dir': str(tmp_path)})
     task._model_file.cleanup_on_delete = True
     model_dir = tmp_path / 'model'
     model_dir.mkdir()
@@ -1330,10 +1331,11 @@ def test_modelscope_progress_ignores_stale_final_during_redownload(
 
     task._ensure_model_file_size_and_paths()
     task._report_modelscope_progress()
-    (tmp_path / 'weights.safetensors.incomplete').write_bytes(b'n' * 20)
+    incomplete = target.with_suffix(target.suffix + '.incomplete')
+    incomplete.write_bytes(b'n' * 20)
     task._report_modelscope_progress()
-    (tmp_path / 'weights.safetensors.incomplete').unlink()
-    target.write_bytes(b'n' * 100)
+    incomplete.write_bytes(b'n' * 100)
+    incomplete.replace(target)
     task._report_modelscope_progress()
 
     assert [

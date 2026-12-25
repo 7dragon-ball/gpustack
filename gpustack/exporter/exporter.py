@@ -1,7 +1,8 @@
 import asyncio
 import re
 from time import monotonic
-from typing import List, Optional, Tuple
+from types import SimpleNamespace
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, generate_latest
@@ -13,7 +14,8 @@ from prometheus_client.core import (
 import uvicorn
 from gpustack.config.config import Config
 from gpustack.exporter.bus_metrics import BusMetricsCollector
-from gpustack.logging import setup_logging
+from gpustack.exporter.gc_metrics import track_full_gc_duration
+from gpustack.logging import setup_logging, uvicorn_log_config
 from gpustack.schemas.cache_providers import DEFAULT_METRICS_PORT_NAME
 from gpustack.schemas.cache_services import (
     CacheService,
@@ -38,8 +40,9 @@ from gpustack.utils.model_instance_workers import (
     model_instance_metrics_placements,
 )
 import logging
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import defer, selectinload
 from fastapi import FastAPI, Response
 
 logger = logging.getLogger(__name__)
@@ -47,6 +50,7 @@ logger = logging.getLogger(__name__)
 # Prometheus label name pattern
 # https://prometheus.io/docs/concepts/data_model/#metric-names-and-labels
 label_name_pattern = r'^[a-zA-Z_:][a-zA-Z0-9_:]*$'
+_label_name_re = re.compile(label_name_pattern)
 
 DEFAULT_METRICS_PATH = "/metrics"
 _RUNTIME_INFO_TTL_SECONDS = 30
@@ -238,13 +242,43 @@ class MetricExporter(Collector):
         cluster_id_to_name = {}
         model_id_to_name = {}
         model_id_to_cluster_id = {}
-        clusters = await Cluster.all(
-            session,
-            options=[
-                selectinload(Cluster.cluster_workers),
-                selectinload(Cluster.cluster_models).selectinload(Model.instances),
-            ],
-        )
+        use_scalar_workers = hasattr(session, "exec")
+        cluster_options = [
+            selectinload(Cluster.cluster_models).selectinload(Model.instances),
+        ]
+        if not use_scalar_workers:
+            cluster_options.insert(
+                0,
+                selectinload(Cluster.cluster_workers)
+                .defer(Worker.status)
+                .defer(Worker.token),
+            )
+        clusters = await Cluster.all(session, options=cluster_options)
+
+        workers_by_cluster: Optional[Dict[int, List]] = None
+        if use_scalar_workers:
+            workers_by_cluster = {}
+            worker_rows = (
+                await session.exec(
+                    select(
+                        Worker.id,
+                        Worker.cluster_id,
+                        Worker.name,
+                        Worker.state,
+                        Worker.labels,
+                    )
+                )
+            ).all()
+            for wid, cid, wname, wstate, wlabels in worker_rows:
+                workers_by_cluster.setdefault(cid, []).append(
+                    SimpleNamespace(
+                        id=wid,
+                        cluster_id=cid,
+                        name=wname,
+                        state=wstate,
+                        labels=wlabels,
+                    )
+                )
 
         for cluster in clusters:
             cluster_id_to_name[str(cluster.id)] = cluster.name
@@ -265,7 +299,11 @@ class MetricExporter(Collector):
             )
 
             # worker metrics
-            workers = cluster.cluster_workers
+            workers = (
+                workers_by_cluster.get(cluster.id, [])
+                if workers_by_cluster is not None
+                else cluster.cluster_workers
+            )
             workers_by_id = {worker.id: worker for worker in workers}
             for worker in workers:
                 worker_label_values = cluster_label_values + [
@@ -282,7 +320,7 @@ class MetricExporter(Collector):
                     "worker_name": worker.name,
                 }
                 for k, v in (worker.labels or {}).items():
-                    if not re.match(label_name_pattern, k):
+                    if not _label_name_re.match(k):
                         continue
                     worker_dynamic_label_keys.append(k)
                     worker_info_metric_values[k] = v
@@ -333,7 +371,7 @@ class MetricExporter(Collector):
                         "cluster_name": cluster.name,
                         "model_id": str(model.id),
                         "model_name": model.name,
-                        "runtime": model.backend,
+                        "runtime": model.backend or "unknown",
                         "runtime_version": model.backend_version or "unknown",
                         "source": model.source,
                         "source_key": model.model_source_key,
@@ -540,12 +578,14 @@ class MetricExporter(Collector):
                 port=self._port,
                 access_log=False,
                 log_level="error",
+                log_config=uvicorn_log_config(),
             )
 
             setup_logging()
             logger.info(f"Serving metric exporter on {config.host}:{config.port}.")
             server = uvicorn.Server(config)
-            await server.serve()
+            with track_full_gc_duration(REGISTRY):
+                await server.serve()
         except Exception as e:
             logger.error(f"Failed to start metric exporter: {e}")
 
@@ -553,16 +593,71 @@ class MetricExporter(Collector):
 async def _metrics_targets(session: AsyncSession, is_proxy: bool):
     """Prometheus HTTP SD target list. The direct list (is_proxy=False)
     holds targets the Prometheus server reaches on its own network; the
-    proxy list holds targets behind the server's tunnel proxy."""
+    proxy list holds targets behind the server's tunnel proxy.
+
+    Prometheus tracks the metrics endpoint's health independently of the
+    worker's management health check.
+    """
     targets = []
-    worker_list = await Worker.all(
-        session=session, options=[selectinload(Worker.cluster)]
-    )
+    if hasattr(session, "exec"):
+        rows = (
+            await session.exec(
+                select(
+                    Worker.id,
+                    Worker.name,
+                    Worker.cluster_id,
+                    Worker.advertise_address,
+                    Worker.ip,
+                    Worker.state,
+                    Worker.metrics_port,
+                    Worker.proxy_mode,
+                    Worker.deleted_at,
+                    Cluster.name,
+                ).join(Cluster, Worker.cluster_id == Cluster.id)
+            )
+        ).all()
+        worker_list = [
+            SimpleNamespace(
+                id=wid,
+                name=wname,
+                cluster_id=cid,
+                advertise_address=adv_addr,
+                ip=ip,
+                state=state,
+                metrics_port=mport,
+                proxy_mode=pmode,
+                deleted_at=deleted_at,
+                cluster=SimpleNamespace(name=cname),
+            )
+            for (
+                wid,
+                wname,
+                cid,
+                adv_addr,
+                ip,
+                state,
+                mport,
+                pmode,
+                deleted_at,
+                cname,
+            ) in rows
+        ]
+    else:
+        worker_list = await Worker.all(
+            session=session,
+            options=[
+                selectinload(Worker.cluster),
+                # Target discovery only inspects address/port/proxy/state fields.
+                defer(Worker.status),
+                defer(Worker.token),
+            ],
+        )
     cluster_workers = {}
     for worker in worker_list:
         preferred_address = worker.advertise_address if not is_proxy else worker.ip
         if (
-            worker.state == WorkerStateEnum.READY
+            worker.deleted_at is None
+            and worker.state in (WorkerStateEnum.READY, WorkerStateEnum.UNREACHABLE)
             and worker.metrics_port
             and worker.metrics_port > 0
             and (is_proxy == (worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL))

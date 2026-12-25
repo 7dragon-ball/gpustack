@@ -223,15 +223,17 @@ Click `Delete` to delete an instance and release all of its resources.
 
 ## ComputeMaster Worker tunnel
 
-This fork adds an optional SSH transport for Kubernetes GPU Service instances on GPUStack v2.3.1. ComputeMaster owns user authentication, password rotation, lease expiry, WebShell and audit. Its gateway connects to a private WebSocket on GPUStack. The Worker reuses its outbound `/connect` session to reach port 22 on the selected Pod. This path needs no node SSH account, public Pod port or per-node relay.
+This fork provides an optional SSH transport for Kubernetes GPU Service instances. It supports a source build and an offline extension for the GPUStack v2.3.1 image. ComputeMaster owns user authentication, password rotation, lease expiry, WebShell and audit. Its gateway connects to a private WebSocket on GPUStack. The Worker reuses its outbound `/connect` session to reach port 22 on the selected Pod. This path needs no node SSH account, public Pod port or per-node relay.
 
 ### Maintaining the fork
 
 Keep new behavior in dedicated modules. When ComputeMaster needs different behavior from an upstream method, override that method in `gpustack/fork/` and delegate ordinary operations to the upstream class. Leave the original import commented at the integration point with the reason and a tracking link. For a small upstream defect, make a minimal inline fix with a comment and an issue link.
 
-The two product entry points are `server/app.py` and `worker/worker.py`. The private routes are registered in `routes/routes.py`. The Worker deletion hook in `routes/workers.py` releases the UUID only after the delete succeeds. The overlay keeps the original `websocket_proxy/connection_manager.py`, `message_client.py` and `message_server.py` intact. A missing or ambiguous import or deletion hook stops the build before any files are changed.
+The source build selects the connection managers in `gpustack/fork/connection_manager.py` from `websocket_proxy/message_client.py` and `websocket_proxy/message_server.py`. It keeps the native heartbeat, registration guard and Worker deletion flow. Replacing or releasing a link immediately revokes its SSH streams under the same ownership check. Ordinary sessions use the original dispatch and teardown. The private routes are registered in `routes/routes.py`.
 
-When upgrading, compare the fork overrides of `MessageClient.run`, `MessageServerHandler.handle_client_connection` and `handle_client` with the new release. Pay particular attention to TLS, claim checks, reconnect generations and release callbacks. Verify both entry points and rerun the tunnel and overlay tests.
+Only the v2.3.1 image overlay uses `fork/message_client.py` and `fork/message_server.py`. Its installer switches the imports in `server/app.py` and `worker/worker.py` and adds a post-delete callback in `routes/workers.py`. It leaves the release transport modules intact. Missing or ambiguous hooks stop the build before any files are written. Do not apply this overlay to a source build.
+
+When upgrading, check both connection manager imports, route ownership during replacement, forced release and normal disconnect, and the Worker's `close_all` hook. Rerun the tunnel and overlay tests.
 
 ### Build and choose a deployment
 

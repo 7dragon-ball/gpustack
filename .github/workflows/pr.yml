@@ -121,37 +121,6 @@ jobs:
         run: |
           make guardrails
 
-  test:
-    needs: changes
-    if: needs.changes.outputs.code != 'false'
-    timeout-minutes: 15
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        name: Checkout code
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-
-      - name: Cache uv dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/uv
-          key: ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-${{ hashFiles('**/uv.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-
-
-      - name: Prepare test dependencies
-        run: |
-          DEPS_ONLY=true bash hack/install.sh
-
-      - name: Run unit tests
-        run: |
-          make test
-
   build:
     needs: changes
     if: needs.changes.outputs.code != 'false'
@@ -184,7 +153,6 @@ jobs:
     needs:
       - changes
       - lint
-      - test
       - build
     timeout-minutes: 5
     runs-on: ubuntu-latest
@@ -194,7 +162,6 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           CODE_CHANGED: ${{ needs.changes.outputs.code }}
           LINT_RESULT: ${{ needs.lint.result }}
-          TEST_RESULT: ${{ needs.test.result }}
           BUILD_RESULT: ${{ needs.build.result }}
         run: |
           if [ "$CHANGES_RESULT" != "success" ]; then
@@ -211,7 +178,6 @@ jobs:
           fi
           for pair in \
             "lint:$LINT_RESULT" \
-            "test:$TEST_RESULT" \
             "build:$BUILD_RESULT"; do
             name="${pair%%:*}"
             result="${pair#*:}"

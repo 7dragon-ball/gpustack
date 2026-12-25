@@ -57,6 +57,7 @@ def _child(pool: Pool, gateway: str) -> FastAPI:
     state.public = set(pool.sources)
     state.registration = (pool.directory() / "registration.sha256").read_text().strip()
     state.links = {}
+    state.link_slots = {node: edge.WorkerSlot() for node in state.nodes}
     state.instance_resolver = edge._resolve
     return child
 

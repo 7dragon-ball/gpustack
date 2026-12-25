@@ -5,13 +5,14 @@ sessions opened by this process terminate here. The installed server continues
 to own the normal Worker protocol, scheduling and inference traffic.
 """
 
+import asyncio
 import hashlib
 import json
 import logging
 import os
 import re
 import secrets
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Optional
 from uuid import UUID
@@ -28,7 +29,11 @@ from gpustack.routes.instance_ssh import TunnelPolicy, router, target_for
 from gpustack.routes.routes import SYSTEM_ROUTES, api_router
 from gpustack.schemas.gpu_instances import GPUInstance, GPUInstancePublic
 from gpustack.fork.connection_manager import ConnectionManager
-from gpustack.websocket_proxy.instance_stream import run_until_closed
+from gpustack.websocket_proxy.instance_stream import (
+    CLOSE_TIMEOUT,
+    LOOKUP_TIMEOUT,
+    run_until_closed,
+)
 from gpustack.websocket_proxy.message import PROTOCOL_VERSION, BinaryType, parse_message
 
 logger = logging.getLogger(__name__)
@@ -45,6 +50,8 @@ WORKER_HEADERS = {
     ("POST", "/v2/traces/otlp"): ("Content-Type", "Content-Encoding"),
 }
 MAX_BODY = 8 * 1024 * 1024
+MEMBERSHIP_INTERVAL = 8.0
+ROUTE_TIMEOUT = 4.0
 EXCHANGE = (BinaryType.CONNECT_RESPONSE, BinaryType.DATA, BinaryType.DISCONNECT)
 
 
@@ -81,7 +88,7 @@ async def _get(state, path, params=None, auth=None):
         params=params,
         headers={"Authorization": auth},
         allow_redirects=False,
-        timeout=aiohttp.ClientTimeout(total=5),
+        timeout=aiohttp.ClientTimeout(total=LOOKUP_TIMEOUT),
     ) as response:
         if response.status != 200:
             raise PermissionError()
@@ -107,10 +114,16 @@ def _member(state, row, policy):
     )
 
 
-async def _worker(state, auth):
+async def _worker(state, auth, uid: Optional[UUID] = None):
     # Worker ownership and the local policy can change without a token rotation.
-    rows = await _get(state, "/v2/workers", {"me": "true"}, auth)
-    (row,) = rows["items"]
+    # The me=true query suppresses all other filters. For a link, require
+    # the Server's exact UUID filter AND its authenticated me flag before
+    # allowing a replacement to retire the current connection.
+    params = {"uuid": str(uid)} if uid is not None else {"me": "true"}
+    rows = await _get(state, "/v2/workers", params, auth)
+    if len(rows["items"]) != 1:
+        raise PermissionError()
+    row = rows["items"][0]
     if row.get("me") is not True or not _member(
         state, row, getattr(state, "instance_ssh_policy", _policy)()
     ):
@@ -167,6 +180,7 @@ async def _lifespan(app):
         raise RuntimeError("Invalid Worker ingress policy")
     _policy()
     state.links = {}
+    state.link_slots = {node: WorkerSlot() for node in state.nodes}
     state.instance_resolver = _resolve
     async with aiohttp.ClientSession(
         trust_env=False,
@@ -313,6 +327,73 @@ async def _from_worker(ws, upstream, manager):
         await upstream.send_bytes(data)
 
 
+class WorkerSlot:
+    """Serialize upstream socket lifetimes for a single configured node."""
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.stop = asyncio.Event()
+        self.previous: Optional[UUID] = None
+
+    @asynccontextmanager
+    async def claim(self):
+        if self.lock.locked():
+            self.stop.set()
+        # Bound concurrent handovers. A contender can retry via Worker backoff.
+        async with asyncio.timeout(ROUTE_TIMEOUT):
+            await self.lock.acquire()
+        try:
+            self.stop.clear()
+            yield
+        finally:
+            self.lock.release()
+
+
+async def _matches_worker_link(state, auth, worker, uid):
+    current = await _worker(state, auth, uid)
+    if current["id"] != worker["id"] or current["name"] != worker["name"]:
+        raise PermissionError()
+    return bool(current.get("proxy_address"))
+
+
+async def _wait_route(state, auth, worker, uid, *, registered: bool):
+    # v2.3.1 accepts /connect before registration and closes the socket
+    # before unregistration. Its callbacks publish/clear proxy_address only
+    # after updating the route registry. A WebSocket close alone is no fence.
+    async with asyncio.timeout(ROUTE_TIMEOUT):
+        while await _matches_worker_link(state, auth, worker, uid) != registered:
+            await asyncio.sleep(0.1)
+
+
+async def _watch_worker(state, auth, worker, uid):
+    # Also reclaim idle links when an unmodified Server deletes a Worker.
+    while True:
+        await asyncio.sleep(MEMBERSHIP_INTERVAL)
+        if not await _matches_worker_link(state, auth, worker, uid):
+            raise PermissionError()
+
+
+@asynccontextmanager
+async def _upstream_link(state, headers):
+    # The HTTP session has no total timeout for long-running watches. Bound
+    # opening and closing separately so a blocked upgrade cannot pin a slot.
+    stack = AsyncExitStack()
+    try:
+        async with asyncio.timeout(ROUTE_TIMEOUT):
+            upstream = await stack.enter_async_context(
+                state.upstream.ws_connect(
+                    "ws://127.0.0.1:80/connect",
+                    headers=headers,
+                    max_msg_size=2**20,
+                    timeout=aiohttp.ClientWSTimeout(ws_close=CLOSE_TIMEOUT),
+                )
+            )
+        yield upstream
+    finally:
+        async with asyncio.timeout(CLOSE_TIMEOUT):
+            await stack.aclose()
+
+
 async def _link(ws, state, auth, worker):
     uid = UUID(ws.headers["x-client-id"])
     node = worker["name"]
@@ -320,27 +401,29 @@ async def _link(ws, state, auth, worker):
     if cidrs != state.nodes[node] + "/32":
         raise PermissionError()
     headers = {"Authorization": auth, "X-Client-ID": str(uid), "X-CIDRs": cidrs}
-    async with state.upstream.ws_connect(
-        "ws://127.0.0.1:80/connect", headers=headers, max_msg_size=2**20
-    ) as upstream:
-        # GPUStack authenticates the bearer and checks the X-Client-ID against
-        # its worker_uuid before it accepts this connection.
-        await ws.accept()
-        manager = ConnectionManager(ws)
-        previous = state.links.get(node)
-        if previous is not None:
-            previous[1].retire_instance_sessions()
-        state.links[node] = (uid, manager)
-        logger.info("Worker connected: %s", node)
-        try:
-            await run_until_closed(
-                _from_worker(ws, upstream, manager), _from_server(ws, upstream)
-            )
-        finally:
-            if state.links.get(node) == (uid, manager):
+    slot = state.link_slots[node]
+    async with slot.claim():
+        if slot.previous == uid:
+            await _wait_route(state, auth, worker, uid, registered=False)
+        async with _upstream_link(state, headers) as upstream:
+            slot.previous = uid
+            await _wait_route(state, auth, worker, uid, registered=True)
+            async with asyncio.timeout(ROUTE_TIMEOUT):
+                await ws.accept()
+            manager = ConnectionManager(ws)
+            state.links[node] = (uid, manager)
+            logger.info("Worker connected: %s", node)
+            try:
+                await run_until_closed(
+                    _from_worker(ws, upstream, manager),
+                    _from_server(ws, upstream),
+                    _watch_worker(state, auth, worker, uid),
+                    slot.stop.wait(),
+                )
+            finally:
                 del state.links[node]
-            await manager.close_instance_sessions()
-            logger.info("Worker disconnected: %s", node)
+                await manager.close_instance_sessions()
+                logger.info("Worker disconnected: %s", node)
 
 
 @app.websocket("/connect")
@@ -351,12 +434,13 @@ async def connect(ws: WebSocket) -> None:
         if not _source(ws, state.public) or ws.query_params:
             raise PermissionError()
         auth = _bearer(ws)
-        worker = await _worker(state, auth)
+        worker = await _worker(state, auth, UUID(ws.headers["x-client-id"]))
         await _link(ws, state, auth, worker)
     except Exception as exc:
         logger.warning("Worker connection closed (%s)", type(exc).__name__)
     finally:
         try:
-            await ws.close()
+            async with asyncio.timeout(CLOSE_TIMEOUT):
+                await ws.close()
         except Exception:
             pass

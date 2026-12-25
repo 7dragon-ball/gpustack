@@ -10,7 +10,6 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from gpustack.websocket_proxy import instance_edge as edge
-from gpustack.websocket_proxy.instance_stream import InstanceStream
 from gpustack.websocket_proxy.message import DataMessage, pack_message
 
 
@@ -206,40 +205,25 @@ async def test_edge_resolves_only_current_worker_and_complete_instance(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_reconnect_retires_only_the_previous_workers_instance_streams(
-    monkeypatch,
-):
-    uid, node = uuid4(), "worker1"
-    old = edge.ConnectionManager(NS(send_bytes=AsyncMock()))
-    other = edge.ConnectionManager(NS(send_bytes=AsyncMock()))
-    channel = InstanceStream(uuid4(), old.websocket)
-    channel.set_connected()
-    old.connections()[channel.session_id] = channel
-    ordinary = object()
-    old.connections()[uuid4()] = ordinary
-    peer = InstanceStream(uuid4(), other.websocket)
-    other.connections()[peer.session_id] = peer
-    state = NS(
-        nodes={node: "10.0.0.6"},
-        links={node: (uid, old), "worker2": (uuid4(), other)},
-        upstream=NS(),
-    )
+async def test_mismatched_link_uuid_cannot_evict_worker(monkeypatch):
+    from starlette.datastructures import Headers
+
+    state = NS(public={"10.0.0.6"})
+    uid = uuid4()
+    auth = "Bearer " + "t" * 32
     ws = NS(
-        headers={"x-client-id": str(uid), "x-cidrs": "10.0.0.6/32"},
-        accept=AsyncMock(),
+        headers=Headers({"authorization": auth, "x-client-id": str(uid)}),
+        app=NS(state=state),
+        client=NS(host="10.0.0.6"),
+        scope=dict(raw_path=b"/connect", path="/connect"),
+        query_params={},
+        close=AsyncMock(),
     )
-    context = AsyncMock()
-    state.upstream.ws_connect = lambda *a, **kw: context
-
-    async def observe(*jobs):
-        for job in jobs:
-            job.close()
-        assert channel.closed
-        assert not peer.closed
-        assert ordinary in old.connections().values()
-        assert state.links[node][1].websocket is ws
-
-    monkeypatch.setattr(edge, "run_until_closed", observe)
-    await edge._link(ws, state, "test", {"name": node})
-    assert node not in state.links
-    assert state.links["worker2"][1] is other
+    lookup = AsyncMock(return_value={"items": [dict(_member_row(), me=False)]})
+    link = AsyncMock()
+    monkeypatch.setattr(edge, "_get", lookup)
+    monkeypatch.setattr(edge, "_link", link)
+    await edge.connect(ws)
+    lookup.assert_awaited_once_with(state, "/v2/workers", {"uuid": str(uid)}, auth)
+    link.assert_not_awaited()
+    ws.close.assert_awaited_once()

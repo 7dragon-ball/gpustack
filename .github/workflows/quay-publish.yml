@@ -11,10 +11,10 @@ permissions:
 
 concurrency:
   group: quay-publish-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
-  IMAGE: quay.io/gpustack/gpustack
+  IMAGE: quay.io/levydotvip/gpustack
   PYTHON_VERSION: "3.11"
 
 jobs:

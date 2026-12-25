@@ -72,6 +72,7 @@ from gpustack.api.auth import (
 )
 from gpustack.api.tenant import require_org_role
 from gpustack.schemas.principals import OrgRole
+from gpustack.routes.instance_ssh import router as instance_ssh_router
 from gpustack.websocket_proxy.message_server import router as message_server_router
 from gpustack.routes.gateway_metrics import router as gateway_metrics_router
 
@@ -616,4 +617,12 @@ api_router.include_router(
     message_server_router,
     tags=["WebSocket Proxy"],
     include_in_schema=True,
+)
+
+# ComputeMaster isolates instance SSH from the management API.
+# https://github.com/7dragon-ball/gpustack/pull/1
+api_router.include_router(
+    instance_ssh_router,
+    prefix=f"{versioned_prefix}/gpu-instances",
+    include_in_schema=False,
 )

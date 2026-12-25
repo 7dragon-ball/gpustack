@@ -96,3 +96,11 @@ The tests use pytest fixtures for proper setup and teardown:
 - `test_http_server`: Simple HTTP server for receiving requests
   - Configurable response size via `response_size` parameter
   - Automatically started/stopped with fixture scope
+
+### Shared Worker ingress
+
+Run `uv run pytest -q tests/websocket_proxy/test_instance_pools.py tests/websocket_proxy/test_instance_http.py`
+to check the installed Worker HTTP routes in both ingress modes, header forwarding,
+source restrictions, credentials and cluster isolation. See
+[Shared ingress for multiple clusters](../../docs/user-guide/gpuservice-instances.md#shared-ingress-for-multiple-clusters)
+for deployment and restart requirements.

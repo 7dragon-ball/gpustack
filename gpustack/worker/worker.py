@@ -65,7 +65,11 @@ from gpustack.gateway import init_async_k8s_config
 from gpustack.client.generated_http_client import default_versioned_prefix
 from gpustack.worker.workload_cleaner import WorkloadCleaner
 from gpustack.utils.uuid import get_worker_name, get_legacy_uuid
-from gpustack.websocket_proxy.message_client import MessageClient
+
+# ComputeMaster binds SSH tasks to the active Worker connection.
+# https://github.com/7dragon-ball/gpustack/pull/1
+# from gpustack.websocket_proxy.message_client import MessageClient
+from gpustack.fork.message_client import MessageClient
 from gpustack.api.auth import BearerTokenAuthenticator
 
 logger = logging.getLogger(__name__)

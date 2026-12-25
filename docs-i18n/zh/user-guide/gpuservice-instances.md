@@ -224,3 +224,95 @@ GPU 服务提供查看日志、查看事件、停止/启动和删除等实例操
     停止实例会释放其计算资源，重新启动时会重新创建实例。实例将分配到新的 IP 地址，临时存储中的所有数据都会丢失。
 
 单击 `Delete` 删除实例并释放其全部资源。
+
+## ComputeMaster Worker 隧道 { #computemaster-worker-tunnel }
+
+本仓库为 GPUStack v2.3.1 的 Kubernetes GPU Service Linux 实例提供可选的 SSH 通道，默认关闭。ComputeMaster 负责用户认证、密码重置、租期、WebShell 和审计。网关连接 GPUStack 的私有 WebSocket，Worker 复用已有的 `/connect` 回连，访问指定 Pod 的 22 端口。无需宿主机 SSH 账号、Pod 公网端口或每台节点单独部署 Relay。
+
+### 维护 fork { #maintaining-the-fork }
+
+新增功能放在独立文件中。ComputeMaster 需要改变上游方法的行为时，只把需要定制的方法复制到 `gpustack/fork/` 的子类中修改，普通请求继续调用上游实现。在接入点注释保留原导入，写明切换原因并附跟踪链接。上游自身的小缺陷可在原处最小修改，注明原因及问题单链接。
+
+服务端和 Worker 分别在 `server/app.py` 和 `worker/worker.py` 切换导入，在 `routes/routes.py` 注册私有路由。离线扩展保留上游 `websocket_proxy/` 下的 `connection_manager.py`、`message_client.py` 和 `message_server.py`。如果导入位置缺失或重复，构建会在写入文件前停止。
+
+升级时逐项对照新版的 `MessageClient.run`、`MessageServerHandler.handle_client_connection` 和 `handle_client`，重点核对 TLS、路由归属、重连代次及释放回调。检查两个入口后重跑隧道和离线安装测试。
+
+### 构建和部署方式 { #build-and-choose-a-deployment }
+
+在本仓库根目录为各目标架构分别构建镜像。使用未安装此扩展的 GPUStack v2.3.1 基础镜像。构建时保留原启动入口与 API 路由，安装隧道模块并追加两条私有 WebSocket 路由。离线构建时提前准备对应架构的基础镜像和 Dockerfile 前端，通过 `--build-arg GPUSTACK_IMAGE=...` 指定本地基础镜像。
+
+```sh
+docker build -f pack/Dockerfile.instance-ssh -t gpustack-instance-ssh:v2.3.1 .
+```
+
+实例池的 Worker 使用这个镜像。服务端选择以下一种方式。
+
+- **独立入口**保留原有 GPUStack Server。在同一台主机运行单进程入口，经 `127.0.0.1:80` 访问原服务。只将实例池 Worker 的 Server 地址切到独立入口。入口按白名单转发 Worker 请求和原有协议。ComputeMaster 的管理 API 地址继续指向原 Server。
+- **内嵌方式**需要 Server 也使用该镜像。在 Server 挂载策略文件，设置 `GPUSTACK_INSTANCE_SSH_POLICY_FILE`，限制下文两条 WebSocket 路径只允许网关访问。目标 Worker 和网关连接必须落在同一个进程，当前不支持跨 Server 转发。
+
+入口和上游 Server 应使用相同的 GPUStack 版本。独立入口和多集群共享入口都按当前版本的 Worker 接口清单（`SYSTEM_ROUTES`）核对 HTTP 方法和目标接口，使用 Worker 自身凭据转发，由 Server 校验资源权限。注册时校验注册令牌，后续请求校验 Worker 所属实例池。允许的 Worker 来源只有访问 `GET /version` 时可以免凭据。管理接口和集群专用接口仍由原 Server 提供。
+
+入口仅在对应接口保留端口预留令牌、模型更新前置条件和 OTLP 载荷请求头。PD/Motor 配置读取和 OTLP 链路上报需要底座版本提供对应接口。在 v2.3.1 上安装 SSH 扩展不会新增这三个接口。
+
+### 策略和 Worker 配置 { #policy-and-worker-setup }
+
+单独生成 32 字节随机数，转成 64 位小写十六进制字符串，原文仅存放在网关的 `keys/instance-tunnel` 中，权限为 `0600`。对该字符串计算 SHA-256，不计换行。将下面模板中的占位符替换为小写十六进制摘要，填写实际集群 ID 和归属主体 ID，文件只读挂载到 `/keys/policy.json`。
+
+```json
+{
+  "token_sha256": "<sha256-of-tunnel-credential>",
+  "cluster_id": 1,
+  "owner_principal_id": 1,
+  "namespace": "gpustack-default",
+  "prefix": "cm-test-"
+}
+```
+
+在各 Worker 配置 `GPUSTACK_PROXY_MODE=tunnel`、`GPUSTACK_INSTANCE_SSH_NAMESPACE=gpustack-default` 和 `GPUSTACK_INSTANCE_SSH_PREFIX=cm-test-`。通过 Downward API 将 `spec.nodeName` 注入 `GPUSTACK_RUNTIME_KUBERNETES_NODE_NAME`。策略、准入规则和 ComputeMaster 交付配置的命名空间与前缀必须一致。
+
+Worker 需要 Kubernetes ServiceAccount 令牌、集群 CA 和该命名空间内 Pod 的 `get` 权限。这项权限能按名称读取命名空间内任意 Pod，名称前缀由应用校验。应用前请核对 ComputeMaster 的 `deploy/cluster-k3s/computemaster-ssh-identity/` 清单。新 Pod 需要 Pod 级 CPU 和内存限制、名称为 `sshd` 的 `quay.io/gpustack/ssh-server:v1.4.0` 辅助容器，以及通过终止消息上报 Ed25519 主机公钥的 `cm-ssh-identity` 初始化容器。实例必须只引用一把托管公钥，名称为 `cm-` 后接 32 位小写十六进制字符。
+
+### 独立入口示例 { #separate-ingress-example }
+
+准备独立的受限目录，只放 `policy.json`、`management`（GPUStack 专用管理密钥）和 `registration.sha256`（集群注册令牌去掉换行后的 SHA-256 十六进制摘要）。管理密钥不得下发到 Worker。将 `edge.env` 中的示例地址替换为**入口实际看到的来源 IP**。网关来源与 Worker 来源不能重叠。节点表填写 Worker 名称和注册的 IPv4 地址。
+
+```text
+GPUSTACK_INSTANCE_SSH_POLICY_FILE=/keys/policy.json
+INSTANCE_GATEWAY_SOURCE=10.70.0.10
+WORKER_SOURCES=10.70.0.21,10.70.0.22
+INSTANCE_NODES={"worker-a":"10.70.0.21","worker-b":"10.70.0.22"}
+```
+
+Linux 上选择网关和 Worker 均能访问的受保护网卡，将其 IP 赋给 `EDGE_BIND_IP`，将密钥目录绝对路径赋给 `EDGE_KEYS`。示例在受保护网络内使用 HTTP/WS，8443 端口本身不提供加密。经过不可信网络时使用加密专网或校验对端身份的 TLS。请勿依靠转发头或共享 NAT 地址辨别客户端身份。
+
+```sh
+docker run --network host --env-file edge.env \
+  --mount "type=bind,src=${EDGE_KEYS:?},dst=/keys,readonly" \
+  --entrypoint python3 gpustack-instance-ssh:v2.3.1 \
+  -m uvicorn gpustack.websocket_proxy.instance_edge:app \
+  --host "${EDGE_BIND_IP:?}" --port 8443 --workers 1 --no-proxy-headers --no-access-log
+```
+
+### 多集群共用入口 { #shared-ingress-for-multiple-clusters }
+
+同一 GPUStack Server 下的多个独立 Kubernetes 集群可以共用一个端口。沿用上面的独立入口命令，将应用换成 `gpustack.websocket_proxy.instance_pools:app`。保留 `--workers 1 --no-proxy-headers`，确保同一进程维护所有连接，并使用实际 TCP 来源做校验。将环境文件中的单池配置替换为 `GPUSTACK_INSTANCE_POOLS_FILE=/keys/pools.json`，按实际环境修改下例后只读挂载到 `/keys/pools.json`。
+
+```json
+{"gateway":"192.168.1.3","pools":[
+  {"cluster":4,"nodes":{"worker-a":"10.0.0.4"},"sources":["10.0.0.4"]},
+  {"cluster":5,"nodes":{"worker-b":"10.0.0.5"},"sources":["10.0.0.5"]}
+]}
+```
+
+* `nodes` 将 Worker 名称映射到注册的 IPv4 地址，`sources` 填入口在 NAT 后看到的来源地址。一个来源只能属于一个集群，网关需要独立来源。若多个集群共用一个出口地址，应分开监听。
+* 管理密钥仍放在 `/keys/management`。每个 `/keys/<集群 ID>/` 目录只读挂载匹配的 `policy.json` 和 `registration.sha256`。同一 Server 下各池的 Worker 名称和注册 IPv4 地址都必须唯一，实例名前缀不得重叠。各池的注册令牌和网关凭据均须独立，网关按目标集群使用对应凭据。
+* 按上文保护 HTTP/WS 传输。修改策略或轮换凭据前先等会话结束，重启入口后逐池探测 `/v2/gpu-instances/ssh-ready`。确认原有实例可用后再开放新交付。
+
+SSH 握手完成后，实例隧道不会因终端空闲或仅单向传输而读超时。握手阶段的 6 秒读取超时、身份复核和网关租期限制仍然生效。当 Worker 正常结束单个终端通道时，网关最多有 5 秒接收剩余输出。Worker 连接中断或被替换时，旧连接上的实例会话立即失效。待 Worker 重连后，请重新打开 SSH 或 WebShell。
+
+### 验证和回退 { #verify-and-roll-back }
+
+1. 执行 `uv run pytest -q tests/websocket_proxy/test_instance_*.py tests/pack/test_instance_ssh_overlay.py` 进行内存协议测试。
+2. 从原管理 API 核对目标 Worker 为 Ready 且代理模式为 tunnel。网关用独立 Bearer 凭据访问 `/v2/gpu-instances/ssh-ready`。探测通过仅代表有一条 Worker 通道可用。
+3. 网关访问测试实例的 `/v2/gpu-instances/{id}/ssh-tunnel`，核对 Pod UID、地址、镜像、资源限制和 SSH 主机公钥，再发送二进制 `start`。GPUStack 复核目标，Worker 再查 Pod 后才连接。双方每 8 秒重新校验。分别验证 CPU 和整卡实例的 SSH 密码登录、WebShell、身份变更后拒绝连接、到期断连和回收。
+4. 回退时先暂停新交付，撤销授权并等待会话退出。恢复 Worker 原镜像和 Server 地址，再停独立入口，或恢复内嵌 Server 原镜像并撤下策略变量。确认没有依赖实例后，再移除专用凭据与准入规则。

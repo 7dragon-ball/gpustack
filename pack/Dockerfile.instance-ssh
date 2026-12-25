@@ -1,0 +1,71 @@
+# syntax=docker/dockerfile:1
+# Build from the root of this fork. Preserve the upstream Worker entrypoint.
+ARG GPUSTACK_IMAGE=quay.io/gpustack/gpustack:v2.3.1
+FROM ${GPUSTACK_IMAGE}
+
+RUN --mount=type=bind,source=gpustack,target=/tmp/instance-ssh python3 -B - /tmp/instance-ssh <<'PY'
+import sys
+from pathlib import Path
+from shutil import copyfile
+
+import gpustack
+
+if gpustack.__version__.removeprefix("v") != "2.3.1":
+    raise RuntimeError("The instance SSH overlay requires GPUStack v2.3.1")
+
+source = Path(sys.argv[1])
+package = Path(gpustack.__file__).resolve().parent
+# Only the imports at the two construction sites change in the base image.
+# Check all hooks before writing anything so release drift fails the build.
+edits = {}
+for file, module, name in (
+    ("server/app.py", "message_server", "MessageServerHandler"),
+    ("worker/worker.py", "message_client", "MessageClient"),
+):
+    path = package / file
+    code = path.read_text()
+    original = f"from gpustack.websocket_proxy.{module} import {name}"
+    replacement = f"from gpustack.fork.{module} import {name}"
+    if code.splitlines().count(original) != 1 or replacement in code:
+        raise RuntimeError(f"Unexpected GPUStack import in {file}")
+    # A commented import must never match ahead of the actual statement.
+    lines = code.splitlines(keepends=True)
+    index = code.splitlines().index(original)
+    lines[index] = f"# {original}\n{replacement}\n"
+    edits[path] = "".join(lines)
+
+# Keep the base release's routes and their permission checks. The development
+# route table imports modules that are not shipped in the v2.3.1 image.
+routes = package / "routes/routes.py"
+if "instance_ssh_router" in routes.read_text():
+    raise RuntimeError("Expected a base image without the instance SSH extension")
+
+modules = (
+    "fork/__init__.py",
+    "fork/connection_manager.py",
+    "fork/message_client.py",
+    "fork/message_server.py",
+    "routes/instance_ssh.py",
+    "websocket_proxy/instance_edge.py",
+    "websocket_proxy/instance_pools.py",
+    "websocket_proxy/instance_stream.py",
+    "worker/instance_ssh.py",
+)
+for module in modules:
+    if (package / module).exists() or not (source / module).is_file():
+        raise RuntimeError(f"Unexpected instance SSH module layout: {module}")
+(package / "fork").mkdir(exist_ok=True)
+for module in modules:
+    copyfile(source / module, package / module)
+for path, code in edits.items():
+    path.write_text(code)
+with routes.open("a") as f:
+    f.write("""
+from gpustack.routes.instance_ssh import router as instance_ssh_router
+api_router.include_router(
+    instance_ssh_router,
+    prefix=f"{versioned_prefix}/gpu-instances",
+    include_in_schema=False,
+)
+""")
+PY

@@ -43,10 +43,13 @@ class ConnectionManager(UpstreamConnectionManager):
     async def close_instance_sessions(self) -> None:
         """Wake all instance streams bound to this exact Worker connection."""
         self.retire_instance_sessions()
+        closing = []
         for sid, channel in list(self._connections.items()):
             if isinstance(channel, InstanceStream):
                 self.pop_connection(sid)
-                await channel.close()
+                closing.append(channel.close())
+        if closing:
+            await asyncio.gather(*closing)
 
     async def dispatch(self, msg: SessionBaseMessage) -> None:
         if isinstance(msg, DisconnectMessage):

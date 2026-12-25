@@ -21,7 +21,10 @@ from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.server.db import async_session
 from gpustack.fork.connection_manager import ConnectionManager
 from gpustack.websocket_proxy.instance_stream import (
+    CLOSE_TIMEOUT,
+    HANDSHAKE_TIMEOUT,
     MAX_CHUNK,
+    RECHECK_TIMEOUT,
     instance_stream,
     run_until_closed,
 )
@@ -188,17 +191,20 @@ async def _serve(ws: WebSocket, instance_id: Optional[int]) -> None:
             if instance_id is None:
                 await ws.send_json({"ready": True})
                 return
-            await stream.write(json.dumps(target.pod).encode())
-            hello = json.loads(await stream.read(timeout=6))
+            async with asyncio.timeout(HANDSHAKE_TIMEOUT):
+                await stream.write(json.dumps(target.pod).encode())
+                hello = json.loads(await stream.read(timeout=HANDSHAKE_TIMEOUT))
             if hello.get("ready") is not True or any(
                 hello.get(k) != v for k, v in target.pod.items()
             ):
                 raise PermissionError()
-            await ws.send_json(hello)
-            if await asyncio.wait_for(ws.receive_bytes(), timeout=6) != b"start":
-                return
-            await _check_current(ws, manager, target, policy, instance_id)
-            await stream.write(b"start")
+            async with asyncio.timeout(HANDSHAKE_TIMEOUT):
+                await ws.send_json(hello)
+                if await ws.receive_bytes() != b"start":
+                    return
+            async with asyncio.timeout(RECHECK_TIMEOUT):
+                await _check_current(ws, manager, target, policy, instance_id)
+                await stream.write(b"start")
             await run_until_closed(
                 _forward_to_gateway(ws, stream),
                 _forward_to_worker(ws, stream),
@@ -213,7 +219,8 @@ async def _serve(ws: WebSocket, instance_id: Optional[int]) -> None:
         logger.debug("Instance channel closed (%s)", type(exc).__name__)
     finally:
         try:
-            await ws.close(code=close_code)
+            async with asyncio.timeout(CLOSE_TIMEOUT):
+                await ws.close(code=close_code)
         except (WebSocketDisconnect, RuntimeError, OSError):
             pass
 

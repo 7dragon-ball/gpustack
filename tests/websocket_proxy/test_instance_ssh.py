@@ -593,3 +593,62 @@ async def test_idle_instance_reads_survive_a_quiet_hour(monkeypatch, direction):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await stream.close()
+
+
+def test_slow_start_revalidates_before_opening_ssh(endpoint, monkeypatch):
+    # Both REST reads are individually within their five-second limit.
+    original = server._check_current
+
+    async def recheck(*args):
+        for _ in range(2):
+            await asyncio.sleep(3.1)
+        await original(*args)
+
+    monkeypatch.setattr(server, "_check_current", recheck)
+    with TestClient(endpoint.app, headers=endpoint.headers) as http:
+        with http.websocket_connect(PATH) as ws:
+            assert ws.receive_json()["ready"]
+            ws.send_bytes(b"start")
+            ws.send_bytes(b"SSH-2.0-test\r\n")
+            assert ws.receive_bytes() == b"SSH-2.0-test\r\n"
+    endpoint.dial.assert_awaited_once_with(TARGET["ip"])
+
+
+@pytest.mark.asyncio
+async def test_disconnect_write_cannot_hold_a_failed_session():
+    frames = []
+
+    async def blocked(data):
+        frames.append(type(parse_message(data)))
+        if frames[-1] is ConnectRequestMessage:
+            raise TimeoutError("send failed")
+        await asyncio.Event().wait()
+
+    manager = ConnectionManager(NS(send_bytes=blocked))
+    with pytest.raises(TimeoutError, match="send failed"):
+        async with asyncio.timeout(2):
+            async with instance_stream(manager):
+                pytest.fail("No connection was established")
+    assert not manager.connections()
+    assert frames == [ConnectRequestMessage, DisconnectMessage]
+
+
+@pytest.mark.asyncio
+async def test_blocked_close_revokes_all_streams_without_touching_worker(monkeypatch):
+    monkeypatch.setattr("gpustack.websocket_proxy.instance_stream.CLOSE_TIMEOUT", 0.02)
+    blocked = asyncio.Event()
+
+    async def send(_data):
+        await blocked.wait()
+
+    socket = NS(send_bytes=send, close=AsyncMock())
+    manager = ConnectionManager(socket)
+    streams = [InstanceStream(uuid4(), socket) for _ in range(32)]
+    for stream in streams:
+        stream.set_connected()
+        manager.register_instance(stream)
+    async with asyncio.timeout(0.4):
+        await manager.close_instance_sessions()
+    assert all(stream.closed for stream in streams)
+    assert not manager.connections()
+    socket.close.assert_not_called()

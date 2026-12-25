@@ -11,6 +11,13 @@ from .message import ConnectRequestMessage, pack_message
 INSTANCE_CHANNEL = "instance-ssh"
 MAX_CHUNK = 65536
 DRAIN_TIMEOUT = 5.0
+CLOSE_TIMEOUT = 0.5
+HANDSHAKE_TIMEOUT = 6.0
+LOOKUP_TIMEOUT = 5.0
+# The gateway can spend its entire reply window before the two sequential
+# control-plane reads begin. Leave a second for each hop's scheduling and I/O.
+RECHECK_TIMEOUT = 2 * LOOKUP_TIMEOUT + 1.0
+START_TIMEOUT = HANDSHAKE_TIMEOUT + RECHECK_TIMEOUT + 1.0
 
 
 class InstanceStream(TunnelConnection):
@@ -85,7 +92,13 @@ class InstanceStream(TunnelConnection):
         self.abort()
         if not self._disconnect_sent and not self.disconnected.is_set():
             self._disconnect_sent = True
-            await super().close()
+            try:
+                async with asyncio.timeout(CLOSE_TIMEOUT):
+                    await super().close()
+            except TimeoutError:
+                # The local channel has already been revoked. Never close the
+                # shared Worker socket to recover a single blocked session.
+                pass
 
 
 @asynccontextmanager
@@ -107,7 +120,7 @@ async def instance_stream(manager) -> AsyncIterator[InstanceStream]:
             raise ConnectionError("Worker disconnected during handshake")
 
     try:
-        await asyncio.wait_for(handshake(), timeout=6)
+        await asyncio.wait_for(handshake(), timeout=HANDSHAKE_TIMEOUT)
         yield channel
     finally:
         try:
@@ -115,7 +128,9 @@ async def instance_stream(manager) -> AsyncIterator[InstanceStream]:
             # Keep a closing stream registered until the Worker acknowledges
             # the disconnect. In-flight frames belong to this stream only.
             if manager.get_connection(sid) is channel and channel.is_connected:
-                await asyncio.wait_for(channel.disconnected.wait(), timeout=0.5)
+                await asyncio.wait_for(
+                    channel.disconnected.wait(), timeout=CLOSE_TIMEOUT
+                )
         except asyncio.TimeoutError:
             pass
         finally:

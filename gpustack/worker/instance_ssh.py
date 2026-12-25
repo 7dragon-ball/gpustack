@@ -11,8 +11,11 @@ import aiohttp
 
 from gpustack.routes.worker.cluster_proxy import _read_token, _resolve_kube_target
 from gpustack.websocket_proxy.instance_stream import (
+    CLOSE_TIMEOUT,
+    HANDSHAKE_TIMEOUT,
     InstanceStream,
     MAX_CHUNK,
+    START_TIMEOUT,
     run_until_closed,
 )
 
@@ -131,15 +134,16 @@ async def _open_ssh(ip: str):
 
 async def serve_instance(channel: InstanceStream) -> None:
     """Attest the Pod, await gateway approval and bridge its SSH sidecar."""
-    target = json.loads(await channel.read(timeout=6))
+    target = json.loads(await channel.read(timeout=HANDSHAKE_TIMEOUT))
     check_target(target)
     _, tls = _resolve_kube_target()
     async with aiohttp.ClientSession(
         connector=aiohttp.TCPConnector(ssl=tls), timeout=aiohttp.ClientTimeout(total=4)
     ) as client:
         hello = await _observe(client, target)
-        await channel.write(json.dumps(hello).encode())
-        if await channel.read(timeout=6) != b"start":
+        async with asyncio.timeout(HANDSHAKE_TIMEOUT):
+            await channel.write(json.dumps(hello).encode())
+        if await channel.read(timeout=START_TIMEOUT) != b"start":
             return
         if await _observe(client, target) != hello:
             raise PermissionError()
@@ -155,4 +159,8 @@ async def serve_instance(channel: InstanceStream) -> None:
             )
         finally:
             writer.close()
-            await writer.wait_closed()
+            try:
+                async with asyncio.timeout(CLOSE_TIMEOUT):
+                    await writer.wait_closed()
+            except TimeoutError:
+                writer.transport.abort()

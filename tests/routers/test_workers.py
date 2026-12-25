@@ -671,3 +671,121 @@ def test_cross_worker_authority_may_re_register_any_record(user):
 
 def test_no_existing_record_is_always_allowed():
     check_existing_worker_ownership(_worker_user(worker_id=1), None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("soft", [False, True])
+async def test_delete_releases_claim_for_replacement_worker(soft):
+    from uuid import uuid4
+    from gpustack.fork.connection_manager import ConnectionManager
+    from gpustack.websocket_proxy.message_server import MessageServerHandler
+    from gpustack.websocket_proxy.instance_stream import InstanceStream
+    from gpustack.websocket_proxy.message import RegisteredClientInfo
+
+    uid, cidr = uuid4(), "10.0.0.6/32"
+    handler = MessageServerHandler("127.0.0.1", 0, 0)
+    request = MagicMock()
+    request.app.state.message_server_handler = handler
+    manager = ConnectionManager(SimpleNamespace(close=AsyncMock()))
+    channel = InstanceStream(uuid4(), manager.websocket)
+    manager.register_instance(channel)
+    handler.connection_managers[uid] = manager
+    handler.client_registry[uid] = RegisteredClientInfo(uid, [cidr])
+    handler._cidr_registry.insert(cidr, uid)
+    worker = _worker(owner_principal_id=10)
+    worker.worker_uuid = str(uid)
+    worker.external_id = "cloud-worker" if soft else None
+    ctx = _ctx(current_principal_id=10, org_role=OrgRole.OWNER)
+    with (
+        _patch_worker_one_by_id(worker),
+        patch("gpustack.routes.workers.WorkerService") as service,
+        patch(
+            "gpustack.routes.workers.publish_worker_tunnel_release",
+            new_callable=AsyncMock,
+        ) as publish,
+    ):
+        delete = service.return_value.delete = AsyncMock()
+        await delete_worker(ctx=ctx, session=MagicMock(), id=worker.id, request=request)
+        delete.assert_awaited_once_with(worker, soft=soft)
+    publish.assert_awaited_once_with(str(uid))
+    assert channel.closed
+    assert handler._cidr_registry.find_exact(cidr) is None
+    manager.websocket.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_delete_tunnel_release_only_after_success():
+    from uuid import uuid4
+    from gpustack.api.exceptions import ConflictException
+
+    request = MagicMock()
+    handler = request.app.state.message_server_handler
+    handler.force_release = AsyncMock(side_effect=RuntimeError("link lost"))
+    worker = _worker(owner_principal_id=10)
+    uid = uuid4()
+    worker.worker_uuid = str(uid)
+    ctx = _ctx(current_principal_id=10, org_role=OrgRole.OWNER)
+    with (
+        _patch_worker_one_by_id(worker),
+        patch("gpustack.routes.workers.WorkerService") as service,
+        patch(
+            "gpustack.routes.workers.publish_worker_tunnel_release",
+            new_callable=AsyncMock,
+        ) as publish,
+    ):
+        service.return_value.delete = AsyncMock(
+            side_effect=[ConflictException(message="busy"), None]
+        )
+        with pytest.raises(ConflictException):
+            await delete_worker(
+                ctx=ctx, session=MagicMock(), id=worker.id, request=request
+            )
+        handler.force_release.assert_not_awaited()
+        publish.assert_not_awaited()
+        await delete_worker(ctx=ctx, session=MagicMock(), id=worker.id, request=request)
+    handler.force_release.assert_awaited_once_with(uid)
+    publish.assert_awaited_once_with(str(uid))
+
+
+@pytest.mark.asyncio
+async def test_worker_uuid_query_exposes_own_route_state(monkeypatch):
+    """The sidecar must see both the exact UUID match and the route callback."""
+    from contextlib import asynccontextmanager
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    from gpustack.policies.base import Allocated
+    from gpustack.routes import workers as route
+    from gpustack.schemas.common import Pagination
+    from gpustack.schemas.workers import WorkerListParams
+
+    uid = str(uuid4())
+    worker = _registration_record(1, uid)
+    worker.created_at = worker.updated_at = datetime.now(timezone.utc)
+    worker.proxy_address = "http://127.0.0.1:8080"
+
+    @asynccontextmanager
+    async def session():
+        yield object()
+
+    query = AsyncMock(
+        return_value=SimpleNamespace(
+            items=[worker],
+            pagination=Pagination(page=1, perPage=100, total=1, totalPage=1),
+        )
+    )
+    monkeypatch.setattr(route.Worker, "paginated_by_query", query)
+    monkeypatch.setattr(route, "async_session", session)
+    monkeypatch.setattr(route, "tenant_list_conditions", lambda *args: [])
+    monkeypatch.setattr(
+        route,
+        "get_workers_allocated",
+        AsyncMock(return_value={1: Allocated(ram=0, vram={})}),
+    )
+    result = await route.get_workers(
+        SimpleNamespace(worker=worker), object(), WorkerListParams(), uuid=uid
+    )
+    assert query.await_args.kwargs["fields"] == {"worker_uuid": uid}
+    row = result.model_dump(mode="json")["items"][0]
+    assert row["me"] and row["proxy_address"] == worker.proxy_address
+    assert "worker_uuid" not in row

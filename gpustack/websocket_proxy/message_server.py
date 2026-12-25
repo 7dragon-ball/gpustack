@@ -15,7 +15,11 @@ from contextlib import asynccontextmanager
 from .patricia_trie import CIDRRegistry
 from fastapi import WebSocket, Depends, APIRouter
 from websockets.asyncio.client import connect as ws_connect
-from .connection_manager import ConnectionManager, RemoteConnectionManager
+
+# Keep the Server's claim checks, heartbeats and peer updates for SSH links.
+# from .connection_manager import ConnectionManager, RemoteConnectionManager
+from gpustack.fork.connection_manager import ConnectionManager
+from .connection_manager import RemoteConnectionManager
 from .message import (
     SessionBaseMessage,
     HeartbeatMessage,
@@ -603,6 +607,8 @@ class MessageServerHandler:
             return False, None
         client_info = self.client_registry.pop(client_id, None)
         connection_manager = self.connection_managers.pop(client_id, None)
+        if isinstance(connection_manager, ConnectionManager):
+            connection_manager.retire_instance_sessions()
         if client_info is None and connection_manager is None:
             return False, None
 
@@ -1231,6 +1237,8 @@ class MessageServerHandler:
                         # client id reaches the loop that is actually current.
                         previous = self.connection_managers.get(client_id)
                         if previous is not None and previous.websocket is not websocket:
+                            if isinstance(previous, ConnectionManager):
+                                previous.retire_instance_sessions()
                             superseded_websocket = previous.websocket
                             self._end_receive_loop(
                                 self._client_receive_tasks.get(client_id)
@@ -1543,6 +1551,8 @@ class MessageServerHandler:
                 socket_list = client_info.unix_sockets if client_info else []
                 self._cidr_registry.remove_client(client_id)
                 del self.connection_managers[client_id]
+                if isinstance(current, ConnectionManager):
+                    current.retire_instance_sessions()
 
                 # Broadcast client disconnection to peers
                 self._enqueue_client_update("remove", client_id, cidr_list, socket_list)

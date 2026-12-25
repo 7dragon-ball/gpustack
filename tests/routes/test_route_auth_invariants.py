@@ -1,5 +1,6 @@
 """Authentication and authorization invariants across server and worker routes."""
 
+import hashlib
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,6 +41,7 @@ from gpustack.api.route_invariants import (
 )
 from gpustack.api.tenant import require_org_role, require_platform_admin
 from gpustack.config.config import Config
+from gpustack.routes import instance_ssh
 from gpustack.routes import ui as ui_routes
 from gpustack.routes.routes import (
     CLUSTER_SYSTEM_ROUTES,
@@ -122,7 +124,15 @@ PUBLIC_HTTP_ROUTES: FrozenSet[HttpRouteKey] = frozenset(
 # Auditable allowlist of WebSocket routes on api_router that enforce authentication
 # inside the handler itself rather than via a FastAPI auth dependency. Each entry
 # must be covered by a behavioral rejection test below.
-HANDLER_AUTHENTICATED_WEBSOCKET_ROUTES: FrozenSet[str] = frozenset({"/connect"})
+INSTANCE_SSH_WEBSOCKET_ROUTES: FrozenSet[str] = frozenset(
+    {
+        "/v2/gpu-instances/ssh-ready",
+        "/v2/gpu-instances/{instance_id}/ssh-tunnel",
+    }
+)
+HANDLER_AUTHENTICATED_WEBSOCKET_ROUTES: FrozenSet[str] = frozenset(
+    {"/connect", *INSTANCE_SSH_WEBSOCKET_ROUTES}
+)
 
 # Auditable allowlist of mutating/POST routes on management_router that do not
 # carry a router-level admin, system-principal, or OrgRole.OWNER dependency.
@@ -362,7 +372,10 @@ def test_every_api_websocket_route_requires_auth_or_is_behaviorally_verified():
     )
 
 
-@pytest.mark.parametrize("ws_path", sorted(HANDLER_AUTHENTICATED_WEBSOCKET_ROUTES))
+@pytest.mark.parametrize(
+    "ws_path",
+    sorted(HANDLER_AUTHENTICATED_WEBSOCKET_ROUTES - INSTANCE_SSH_WEBSOCKET_ROUTES),
+)
 def test_handler_authenticated_websocket_routes_reject_unauthenticated_connections(
     ws_path,
 ):
@@ -394,6 +407,39 @@ def test_handler_authenticated_websocket_routes_reject_unauthenticated_connectio
     authenticator.authenticate.assert_awaited_once()
     handler.handle_client_connection.assert_not_awaited()
     handler.handle_server_federation.assert_not_awaited()
+
+
+@pytest.mark.parametrize("route", sorted(INSTANCE_SSH_WEBSOCKET_ROUTES))
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"Authorization": "Bearer " + "b" * 64}],
+    ids=["missing-credential", "wrong-credential"],
+)
+def test_instance_ssh_rejects_unauthenticated_connections_before_lookup(route, headers):
+    app = FastAPI()
+    app.include_router(api_router)
+    # Enable the gateway so a disabled tunnel cannot mask an auth regression.
+    policy = instance_ssh.TunnelPolicy(
+        token_sha256=hashlib.sha256(b"a" * 64).hexdigest(),
+        cluster_id=1,
+        owner_principal_id=1,
+        namespace="gpustack-default",
+        prefix="cm-test-",
+    )
+    app.state.instance_ssh_policy = lambda: policy
+    ws_path = route.format(instance_id=1)
+    with (
+        patch.object(instance_ssh, "authorize", wraps=instance_ssh.authorize) as auth,
+        patch.object(instance_ssh, "resolve") as resolve,
+        TestClient(app) as client,
+    ):
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect(ws_path, headers=headers):
+                pytest.fail(f"WebSocket route {ws_path} accepted an invalid credential")
+
+    assert exc_info.value.code == 1008
+    auth.assert_called_once()
+    resolve.assert_not_called()
 
 
 def test_router_tiers_carry_expected_auth_and_scope_dependencies():

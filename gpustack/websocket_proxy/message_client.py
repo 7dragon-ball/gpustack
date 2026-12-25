@@ -13,7 +13,10 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 from typing import List, Optional
 from gpustack.ssl_context import make_ssl_context
-from .connection_manager import ClientConnectionManager
+
+# Keep heartbeat and reconnect handling in the Worker loop for SSH links.
+# from .connection_manager import ClientConnectionManager
+from gpustack.fork.connection_manager import ClientConnectionManager
 from .message import (
     BaseClientInfo,
     HeartbeatMessage,

@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: quay-publish-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   IMAGE: quay.io/gpustack/gpustack
@@ -89,13 +89,45 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check disk space
+        id: disk-space
+        run: |
+          AVAIL_GB=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+          echo "Available root disk space: ${AVAIL_GB}G"
+          echo "need_cleanup=$([[ ${AVAIL_GB} -lt 50 ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Maximize Docker build space
+        if: ${{ steps.disk-space.outputs.need_cleanup == 'true' }}
+        uses: gpustack/.github/.github/actions/maximize-docker-build-space@main
+        with:
+          deep-clean: true
+          root-reserve-mb: 20480
+
       - name: Set up Docker Buildx
+        id: setup-buildx
         uses: docker/setup-buildx-action@v3
         with:
           driver-opts: |
             network=host
             env.BUILDKIT_STEP_LOG_MAX_SIZE=-1
             env.BUILDKIT_STEP_LOG_MAX_SPEED=-1
+
+      - name: Cache BuildKit cache mounts
+        id: setup-buildx-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.cache
+          key: cache-mount-v2-${{ matrix.arch }}-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            cache-mount-v2-${{ matrix.arch }}-
+
+      - name: Restore BuildKit cache mounts
+        uses: reproducible-containers/buildkit-cache-dance@v3
+        with:
+          builder: ${{ steps.setup-buildx.outputs.name }}
+          cache-dir: ${{ github.workspace }}/.cache
+          dockerfile: ${{ github.workspace }}/pack/Dockerfile
+          skip-extraction: ${{ steps.setup-buildx-cache.outputs.cache-hit }}
 
       - name: Log in to Quay.io
         uses: docker/login-action@v3

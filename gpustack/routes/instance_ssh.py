@@ -8,11 +8,11 @@ import os
 import re
 import secrets
 from pathlib import Path
-from typing import Dict, NamedTuple, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 from uuid import UUID
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from sqlmodel import select
 
 from gpustack.schemas.gpu_instances import GPUInstance
@@ -44,6 +44,53 @@ class TunnelPolicy(BaseModel):
     prefix: str = Field(pattern=r"^[a-z][a-z0-9-]{6,24}-$")
 
 
+_COMPOSE_POLICY = Path("/run/cm-policy/ssh.json")
+_policies = TypeAdapter(List[TunnelPolicy])
+
+
+def _embedded_policy(ws: WebSocket) -> bool:
+    state = getattr(getattr(ws, "app", None), "state", None)
+    return (
+        os.getenv("GPUSTACK_INSTANCE_SSH_POLICY_FILE") == str(_COMPOSE_POLICY)
+        and getattr(state, "instance_resolver", None) is None
+        and getattr(state, "instance_ssh_policy", None) is None
+    )
+
+
+def _file_policy(ws: WebSocket, path: Path, digest: str) -> TunnelPolicy:
+    """Only the integrated, read-only policy volume supports extra pools."""
+    primary = TunnelPolicy.model_validate_json(path.read_bytes())
+    if not _embedded_policy(ws) or secrets.compare_digest(primary.token_sha256, digest):
+        return primary
+    try:
+        raw = path.with_name("ssh-pools.json").read_bytes()
+    except FileNotFoundError:
+        raise PermissionError() from None
+    policies = _policies.validate_json(raw)
+    if not 2 <= len(policies) <= 16 or policies[0] != primary:
+        raise PermissionError()
+    ids, tokens, prefixes = set(), set(), set()
+    selected = None
+    for policy in policies:
+        if (
+            policy.cluster_id in ids
+            or policy.token_sha256 in tokens
+            or any(
+                p.startswith(policy.prefix) or policy.prefix.startswith(p)
+                for p in prefixes
+            )
+        ):
+            raise PermissionError()
+        ids.add(policy.cluster_id)
+        tokens.add(policy.token_sha256)
+        prefixes.add(policy.prefix)
+        if secrets.compare_digest(policy.token_sha256, digest):
+            selected = policy
+    if selected is None:
+        raise PermissionError()
+    return selected
+
+
 class TunnelTarget(NamedTuple):
     """Keep the managed key reference local for revalidation across a session."""
 
@@ -61,12 +108,8 @@ def authorize(ws: WebSocket) -> TunnelPolicy:
     values = ws.headers.getlist("authorization")
     if len(values) != 1 or not re.fullmatch(r"Bearer [a-f0-9]{64}", values[0]):
         raise PermissionError()
-    policy = (
-        load_policy()
-        if load_policy
-        else TunnelPolicy.model_validate_json(Path(path).read_bytes())
-    )
     digest = hashlib.sha256(values[0][7:].encode()).hexdigest()
+    policy = load_policy() if load_policy else _file_policy(ws, Path(path), digest)
     if not secrets.compare_digest(policy.token_sha256, digest):
         raise PermissionError()
     return policy
@@ -194,7 +237,10 @@ async def _serve(ws: WebSocket, instance_id: Optional[int]) -> None:
         await ws.accept()
         async with instance_stream(manager) as stream:
             if instance_id is None:
-                await ws.send_json({"ready": True})
+                hello = {"ready": True}
+                if _embedded_policy(ws):
+                    hello["clusterId"] = policy.cluster_id
+                await ws.send_json(hello)
                 return
             async with asyncio.timeout(HANDSHAKE_TIMEOUT):
                 await stream.write(json.dumps(target.pod).encode())

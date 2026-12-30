@@ -274,6 +274,8 @@ docker build -f pack/Dockerfile.instance-ssh -t gpustack-instance-ssh:v2.3.1 .
 
 Worker 需要 Kubernetes ServiceAccount 令牌、集群 CA 和该命名空间内 Pod 的 `get` 权限。这项权限能按名称读取命名空间内任意 Pod，名称前缀由应用校验。应用前请核对 ComputeMaster 的 `deploy/cluster-k3s/computemaster-ssh-identity/` 清单。新 Pod 需要 Pod 级 CPU 和内存限制、名称为 `sshd` 的 `quay.io/gpustack/ssh-server:v1.4.0` 辅助容器，以及通过终止消息上报 Ed25519 主机公钥的 `cm-ssh-identity` 初始化容器。实例必须只引用一把托管公钥，名称为 `cm-` 后接 32 位小写十六进制字符。
 
+内嵌方式下，ComputeMaster 保留主集群策略 `/run/cm-policy/ssh.json`。接入第二个独立 K3s 集群后，交付服务在同一卷中自动生成 `ssh-pools.json`。第一项须与主集群策略一致，集群 ID、令牌摘要不能重复，实例名前缀不能重叠。附加策略无效时，主集群仍可独立核验。各凭据只对应一个集群，内嵌就绪响应返回对应的 `clusterId`。接入第二个集群前请先升级 Server。独立 Worker 入口和自定义策略路径继续使用原单策略。
+
 ### 独立入口示例 { #separate-ingress-example }
 
 准备独立的受限目录，只放 `policy.json`、`management`（GPUStack 专用管理密钥）和 `registration.sha256`（集群注册令牌去掉换行后的 SHA-256 十六进制摘要）。管理密钥不得下发到 Worker。将 `edge.env` 中的示例地址替换为**入口实际看到的来源 IP**。网关来源与 Worker 来源不能重叠。节点表填写 Worker 名称和注册的 IPv4 地址。

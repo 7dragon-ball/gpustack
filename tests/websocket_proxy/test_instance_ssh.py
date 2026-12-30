@@ -738,3 +738,115 @@ async def test_blocked_close_revokes_all_streams_without_touching_worker(monkeyp
     assert all(stream.closed for stream in streams)
     assert not manager.connections()
     socket.close.assert_not_called()
+
+
+def test_multi_pool_gateway_policy_isolation(tmp_path, monkeypatch):
+    path = tmp_path / "ssh.json"
+    monkeypatch.setenv("GPUSTACK_INSTANCE_SSH_POLICY_FILE", str(path))
+
+    def client(token):
+        return NS(
+            headers=Headers({"authorization": f"Bearer {token}"}), query_params={}
+        )
+
+    def policy(cluster, prefix, token):
+        return dict(
+            cluster_id=cluster,
+            prefix=prefix,
+            token_sha256=hashlib.sha256(token.encode()).hexdigest(),
+            owner_principal_id=7,
+            namespace="gpustack-default",
+        )
+
+    a, b = secrets.token_hex(32), secrets.token_hex(32)
+    first = policy(11, "cm-alpha-", a)
+    second = policy(12, "cm-bravo-", b)
+    path.write_text(json.dumps(first))
+    original = server.authorize(client(a))
+    extra = path.with_name("ssh-pools.json")
+    extra.write_text(json.dumps([first, second]))
+    # A manual policy never grants access through adjacent files.
+    with pytest.raises(PermissionError):
+        server.authorize(client(b))
+    monkeypatch.setattr(server, "_COMPOSE_POLICY", path)
+    assert server.authorize(client(a)) == original
+    assert server.authorize(client(b)).cluster_id == 12
+    # A standalone Worker ingress may reuse the primary path, never its siblings.
+    edge = client(b)
+    edge.app = NS(state=NS(instance_resolver=object()))
+    with pytest.raises(PermissionError):
+        server.authorize(edge)
+    with pytest.raises(PermissionError):
+        server.authorize(client(secrets.token_hex(32)))
+    for invalid in [
+        [dict(first, owner_principal_id=8), second],
+        [first, dict(second, cluster_id=11)],
+        [first, second, dict(second, cluster_id=13, prefix="cm-other-")],
+        [first, dict(second, prefix="cm-alpha-extra-")],
+        [first, second, {}],
+    ]:
+        extra.write_text(json.dumps(invalid))
+        with pytest.raises((PermissionError, ValueError)):
+            server.authorize(client(b))
+        assert server.authorize(client(a)) == original
+    extra.unlink()
+    with pytest.raises(PermissionError):
+        server.authorize(client(b))
+    assert server.authorize(client(a)) == original
+
+
+def test_composed_worker_tunnel_revalidates_its_own_pool(
+    endpoint, tmp_path, monkeypatch
+):
+    e = endpoint
+    path = tmp_path / "policy.json"
+    monkeypatch.setattr(server, "_COMPOSE_POLICY", path)
+    extra = path.with_name("ssh-pools.json")
+    original = json.loads(path.read_text())
+    other_token = secrets.token_hex(32)
+    second = dict(
+        original,
+        cluster_id=8,
+        prefix="cm-other-",
+        token_sha256=hashlib.sha256(other_token.encode()).hexdigest(),
+    )
+    with TestClient(e.app, headers=e.headers) as http:
+        with http.websocket_connect(PATH) as ws:
+            assert ws.receive_json()["ready"]
+            extra.write_text(json.dumps([original, second]))
+            # The handshake rechecks the policy and the Worker before starting SSH.
+            ws.send_bytes(b"start")
+            ws.send_bytes(b"primary")
+            assert ws.receive_bytes() == b"primary"
+        with http.websocket_connect("/v2/gpu-instances/ssh-ready") as ws:
+            assert ws.receive_json() == {"ready": True, "clusterId": 3}
+        http.headers["authorization"] = "Bearer " + other_token
+        with pytest.raises(WebSocketDisconnect):
+            with http.websocket_connect(PATH):
+                pass
+        e.row.cluster_id = 8
+        e.row.name = "cm-other-demo"
+        e.row.status.node_name = "worker-bravo"
+        e.pod["metadata"]["name"] = e.row.name
+        e.pod["metadata"]["ownerReferences"][0]["name"] = e.row.name
+        e.pod["spec"]["nodeName"] = e.row.status.node_name
+        monkeypatch.setenv("GPUSTACK_INSTANCE_SSH_PREFIX", second["prefix"])
+        monkeypatch.setenv(
+            "GPUSTACK_RUNTIME_KUBERNETES_NODE_NAME", e.row.status.node_name
+        )
+        with http.websocket_connect("/v2/gpu-instances/ssh-ready") as ws:
+            assert ws.receive_json() == {"ready": True, "clusterId": 8}
+        with http.websocket_connect(PATH) as ws:
+            assert ws.receive_json()["node"] == "worker-bravo"
+            ws.send_bytes(b"start")
+            ws.send_bytes(b"secondary")
+            assert ws.receive_bytes() == b"secondary"
+        http.headers.update(e.headers)
+        with pytest.raises(WebSocketDisconnect):
+            with http.websocket_connect(PATH):
+                pass
+        http.headers["authorization"] = "Bearer " + other_token
+        extra.unlink()
+        with pytest.raises(WebSocketDisconnect):
+            with http.websocket_connect("/v2/gpu-instances/ssh-ready"):
+                pass
